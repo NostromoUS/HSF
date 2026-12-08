@@ -1,8 +1,8 @@
-name: Windows x64 test add-on
+name: DLSS-only Windows test add-on
 
 on:
   push:
-    branches: [hsf-windows-test-build]
+    branches: [hsf-dlss-only-test-build]
   workflow_dispatch:
 
 permissions:
@@ -42,7 +42,36 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build build --target hsf_addon --parallel 4 || exit /b 1
+          cmake --build build --target hsf_addon motion_timing_test sl_copies_test --parallel 4 > build-output.txt 2>&1
+          if errorlevel 1 (
+            type build-output.txt
+            for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
+            exit /b 1
+          )
+          type build-output.txt
+
+      - name: Build the x86 add-on
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
+          cmake -S HSF -B build32 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build32 --target hsf_addon motion_timing_test --parallel 4 > build-output.txt 2>&1
+          if errorlevel 1 (
+            type build-output.txt
+            for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
+            exit /b 1
+          )
+          type build-output.txt
+
+      - name: Run offline tests
+        shell: cmd
+        run: |
+          powershell -NoProfile -File HSF/tools/guard.ps1 || exit /b 1
+          build\motion_timing_test.exe || exit /b 1
+          build32\motion_timing_test.exe || exit /b 1
+          build\sl_copies_test.exe || exit /b 1
+          build\sl_copies_test.exe --unstarted || exit /b 1
 
       - name: Check the built add-on
         shell: pwsh
@@ -57,12 +86,15 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('ReShade runtime: FP16 conversion output is HDR10')) {
             throw 'HDR test build marker missing'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('DLSS only: waiting for fresh game motion and depth')) {
+            throw 'DLSS-only test build marker missing'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload hsf.addon64
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-Control-HDR-x64
+          name: HSF-DLSS-only-with-HDR-x64
           path: build/hsf.addon64
           if-no-files-found: error
