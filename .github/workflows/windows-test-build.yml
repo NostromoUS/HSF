@@ -1,8 +1,8 @@
-name: DLSS-only Windows test add-on
+name: XeFG load notification test add-on
 
 on:
   push:
-    branches: [hsf-dlss-only-test-build]
+    branches: [hsf-xefg-discovery-test-build]
   workflow_dispatch:
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build build --target hsf_addon motion_timing_test sl_copies_test --parallel 4 > build-output.txt 2>&1
+          cmake --build build --target hsf_addon hsf_dlssg_helper motion_timing_test sl_copies_test xmx_discovery_test --parallel 4 > build-output.txt 2>&1
           if errorlevel 1 (
             type build-output.txt
             for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
@@ -68,6 +68,11 @@ jobs:
         shell: cmd
         run: |
           powershell -NoProfile -File HSF/tools/guard.ps1 || exit /b 1
+          build\xmx_discovery_test.exe
+          if errorlevel 1 (
+            echo ::error::XeFG discovery test exited %ERRORLEVEL%
+            exit /b 1
+          )
           build\motion_timing_test.exe || exit /b 1
           build32\motion_timing_test.exe || exit /b 1
           build\sl_copies_test.exe || exit /b 1
@@ -89,12 +94,15 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('DLSS only: waiting for fresh game motion and depth')) {
             throw 'DLSS-only test build marker missing'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('generator discovery: initial scan and DLL load notifications')) {
+            throw 'XeFG discovery build marker missing'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload hsf.addon64
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-DLSS-only-with-HDR-x64
+          name: HSF-XeFG-load-notifications-x64
           path: build/hsf.addon64
           if-no-files-found: error
