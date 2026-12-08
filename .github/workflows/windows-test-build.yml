@@ -37,14 +37,32 @@ jobs:
           New-Item -ItemType Junction -Path 'Streamline SDK' -Target $sdk | Out-Null
 
       - name: Build the x64 add-on
+        shell: cmd
         run: |
-          cmake -S HSF -B build -G "Visual Studio 17 2022" -A x64
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build --config Release --target hsf_addon --parallel 4
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build --target hsf_addon --parallel 4 || exit /b 1
+
+      - name: Check the built add-on
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'build/hsf.addon64'))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+              !([BitConverter]::ToUInt16($bytes, $pe + 22) -band 0x2000)) {
+            throw 'Expected an x64 Windows DLL'
+          }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('ReShade runtime: FP16 conversion output is HDR10')) {
+            throw 'HDR test build marker missing'
+          }
+          $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
+          "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload hsf.addon64
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: HSF-Control-HDR-x64
-          path: build/Release/hsf.addon64
+          path: build/hsf.addon64
           if-no-files-found: error
