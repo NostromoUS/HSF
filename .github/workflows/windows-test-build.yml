@@ -1,0 +1,50 @@
+name: Windows x64 test add-on
+
+on:
+  push:
+    branches: [hsf-windows-test-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out HSF
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Prepare NVIDIA Streamline SDK 2.14.1
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'streamline-sdk.zip'
+          $url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.1/streamline-sdk-v2.14.1.zip'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '92c4d954631a1710da86ca3fa8d5034f2b9503838c95fc4ae977ae149319781b') {
+            throw 'Streamline SDK checksum mismatch'
+          }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'streamline-sdk'
+          Expand-Archive $archive $unpacked
+          $library = Get-ChildItem $unpacked -Recurse -File -Filter 'sl.interposer.lib' |
+            Where-Object { $_.FullName -like '*\lib\x64\sl.interposer.lib' } | Select-Object -First 1
+          if (!$library) { throw 'Missing x64 Streamline import library' }
+          $sdk = $library.Directory.Parent.Parent.FullName
+          if (!(Test-Path (Join-Path $sdk 'include/sl.h'))) { throw 'Missing Streamline headers' }
+          New-Item -ItemType Junction -Path 'Streamline SDK' -Target $sdk | Out-Null
+
+      - name: Build the x64 add-on
+        run: |
+          cmake -S HSF -B build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target hsf_addon --parallel 4
+
+      - name: Upload hsf.addon64
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HSF-Control-HDR-x64
+          path: build/Release/hsf.addon64
+          if-no-files-found: error
