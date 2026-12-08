@@ -1031,7 +1031,7 @@ void Configure(bool wanted, const wchar_t* intel_folder, LogFunction log) {
   const std::wstring streamline = std::wstring(g_folder) + L"\\HSF_streamline";
   if (GetFileAttributesW((streamline + L"\\libxess_fg.dll").c_str()) != INVALID_FILE_ATTRIBUTES) wcsncpy_s(g_intel_folder, streamline.c_str(), _TRUNCATE);
   if (!wanted) return;
-  Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G");
+  Line("FgEngine=xemfg (EXPERIMENTAL): Intel's XeSS frame generation in place of NVIDIA's, inside DLSS-G (5 s rescan test)");
   if (!Preflight()) Line("plain DLSS-G for this run");
 }
 
@@ -1061,7 +1061,8 @@ void Poll() {
   if (!g_wanted || !g_preflight_passed) return;
   const uint64_t now = GetTickCount64();
   std::lock_guard guard(g_poll_lock);
-  if (now - g_last_poll < 1000) return;
+  const uint64_t interval_ms = g_hooks_installed.load(std::memory_order_relaxed) > 0 ? 5000 : 1000;
+  if (now - g_last_poll < interval_ms) return;
   g_last_poll = now;
   HMODULE modules[1024];
   DWORD bytes = 0;

@@ -1,8 +1,8 @@
-name: DLSS-only Windows test add-on
+name: XeFG five-second rescan test add-on
 
 on:
   push:
-    branches: [hsf-dlss-only-test-build]
+    branches: [hsf-xefg-poll-test]
   workflow_dispatch:
 
 permissions:
@@ -89,12 +89,15 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('DLSS only: waiting for fresh game motion and depth')) {
             throw 'DLSS-only test build marker missing'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('5 s rescan test')) {
+            throw 'XeFG rescan test marker missing'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload hsf.addon64
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-DLSS-only-with-HDR-x64
+          name: HSF-XeFG-5s-rescan-x64
           path: build/hsf.addon64
           if-no-files-found: error
