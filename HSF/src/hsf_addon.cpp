@@ -33,6 +33,7 @@
 #ifdef HSF_SL_GAME
 #include <d3d12.h>
 #include "sl_bring.h"
+#include "menu_trace_callbacks.h"
 #include "fp16_swap.h"
 #include "hook_patch.h"
 #include "ngx_input.h"
@@ -5096,6 +5097,9 @@ alignas(16) constexpr uint8_t kMotionFrameProcessed[16] = {0x3b, 0x33, 0x34, 0xa
 #endif
 
 void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, resource_view) {
+#ifdef HSF_SL_GAME
+  hsf::menutrace::CallbackTimer timer(g_sl_bring, hsf::menutrace::callbacks.motion_ms);
+#endif
   PollIni();
   if (!rtv.handle) {
     UpdateStats();
@@ -5109,6 +5113,7 @@ void OnFinishEffects(effect_runtime* runtime, command_list*, resource_view rtv, 
 
 #ifdef HSF_SL_GAME
 void OnMotionPresent(effect_runtime* runtime) {
+  hsf::menutrace::CallbackTimer timer(g_sl_bring, hsf::menutrace::callbacks.motion_ms);
   uint64_t processed = 0;
   runtime->get_private_data(kMotionFrameProcessed, &processed);
   if (processed == after_effects) {
@@ -5193,7 +5198,10 @@ void OnReshadePresent(effect_runtime* runtime) {
 
 // HSF's presenters take the native device under ReShade's proxy of their own new device from here (they ignore every other device).
 #ifdef HSF_SL_GAME
-void OnSlBringPresent(effect_runtime*) { hsf::slbring::Poll(); }
+void OnSlBringPresent(effect_runtime*) {
+  hsf::menutrace::CallbackTimer timer(g_sl_bring, hsf::menutrace::callbacks.status_ms);
+  hsf::slbring::Poll();
+}
 #endif
 
 bool g_in_helper = false;  // True inside HSF's own DLSS-G helper process.
@@ -7088,6 +7096,9 @@ const char* FinderReason() {
 }
 
 void OnMenuFrame(effect_runtime*) {
+#ifdef HSF_SL_GAME
+  hsf::menutrace::CallbackTimer timer(g_sl_bring, hsf::menutrace::callbacks.status_ms);
+#endif
   ++g_finder_frame;
   FinderTick();
   {
@@ -7131,6 +7142,9 @@ void OnMenuFrame(effect_runtime*) {
 // The GPU reserve, once per new load reading (about a second): the card's load, and how many of the game's real frames since the last reading
 // were spikes. Frame generation's state and frame rates come from what the menu shows.
 void OnReserveFrame(effect_runtime*) {
+#ifdef HSF_SL_GAME
+  hsf::menutrace::CallbackTimer timer(g_sl_bring, hsf::menutrace::callbacks.status_ms);
+#endif
   const bool wanted = g_gpu_reserve && g_extra_enabled;
   g_load_reader->Want(wanted);
   static size_t s_read_to = 0;
@@ -9064,6 +9078,9 @@ void DrawScoreView() {
 }
 
 void DrawOsd(effect_runtime*) {
+#ifdef HSF_SL_GAME
+  hsf::menutrace::CallbackTimer timer(g_sl_bring, hsf::menutrace::callbacks.osd_ms);
+#endif
   DrawScoreView();
   if (g_overlay_mode == 0) return;
   // Nothing measured yet: the first frames.

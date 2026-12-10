@@ -14,6 +14,17 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+double NowMs() {
+  static const double to_ms = [] {
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    return 1000.0 / static_cast<double>(frequency.QuadPart);
+  }();
+  LARGE_INTEGER counter;
+  QueryPerformanceCounter(&counter);
+  return static_cast<double>(counter.QuadPart) * to_ms;
+}
+
 using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
 using GetDescFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, DXGI_SWAP_CHAIN_DESC*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
@@ -444,14 +455,22 @@ void Start(IUnknown* game, IUnknown* made, IUnknown* queue, IUnknown* real_queue
   }
 }
 
-void BeforePresent(IUnknown* game) {
+void BeforePresent(IUnknown* game, PresentTiming* timing) {
+  if (timing != nullptr) *timing = {};
   if (!g_active.load() || game != g_game.load()) return;
   // A copy made before HSF hooked the class table may be put back on an object later: it is hooked as itself.
   for (void* const object : {g_game.load(), g_made.load()}) {
     if (object != nullptr && For(object) != nullptr && !Carries(*static_cast<void***>(object))) HookTable(object);
   }
   const bool due = g_space_due.exchange(false);
-  if (due || ++g_presents % SPACE_EVERY == 0) PushSpace(due);
+  if (due || ++g_presents % SPACE_EVERY == 0) {
+    const double start = timing != nullptr ? NowMs() : 0.0;
+    PushSpace(due);
+    if (timing != nullptr) {
+      timing->space_ms = NowMs() - start;
+      timing->space_pushed = true;
+    }
+  }
   AcquireSRWLockExclusive(&g_lock);
   ComPtr<IDXGISwapChain3> made = Made();
   const UINT index = made ? made->GetCurrentBackBufferIndex() : UINT_MAX;
@@ -459,8 +478,10 @@ void BeforePresent(IUnknown* game) {
   if (index < g_count && g_proxy[index] && MakeConverter() && SUCCEEDED(MadeBuffer(index, &real))) {
     const UINT slot = static_cast<UINT>(g_frame++ % RING);
     if (g_fence->GetCompletedValue() < g_alloc_value[slot]) {
+      const double start = timing != nullptr ? NowMs() : 0.0;
       g_fence->SetEventOnCompletion(g_alloc_value[slot], g_event);
       WaitForSingleObject(g_event, 2000);
+      if (timing != nullptr) timing->fence_ms = NowMs() - start;
     }
     g_alloc[slot]->Reset();
     g_list->Reset(g_alloc[slot].Get(), nullptr);

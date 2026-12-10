@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include "fp16_swap.h"
 #include "frame_checks.h"
 #include "hook_patch.h"
+#include "menu_trace_callbacks.h"
 #include "nvof_flow.h"
 
 namespace hsf::slbring {
@@ -756,8 +758,7 @@ double NowMs() {
   return static_cast<double>(counter.QuadPart) * to_ms;
 }
 
-void CountFrameTime() {
-  const double now = NowMs();
+void CountFrameTime(double now) {
   const double gap = g_times.last != 0 ? now - g_times.last : 0;
   g_times.last = now;
   if (gap <= 0 || gap > 1000) return;
@@ -785,24 +786,26 @@ void ApplyReflex() {
   Line("Reflex: low latency%s, FPS cap %u: %d", boost ? " + boost" : "", cap, static_cast<int>(result));
 }
 
-void BeginFrame(bool sleep) {
+double BeginFrame(bool sleep) {
   ApplyReflex();
   g_token = nullptr;
   g_marked_submit_end = false;
-  if (g_sl_new_token == nullptr || g_sl_marker == nullptr) return;
+  if (g_sl_new_token == nullptr || g_sl_marker == nullptr) return 0;
   const uint32_t index = ++g_frame_index;
   if (g_sl_new_token(g_token, &index) != sl::Result::eOk) {
     g_token = nullptr;
-    return;
+    return 0;
   }
+  double slept = 0;
   if (sleep && g_sleep_on.load() && g_sl_reflex_sleep != nullptr) {
     const double before = NowMs();
     g_sl_reflex_sleep(*g_token);
-    const double slept = NowMs() - before;
+    slept = NowMs() - before;
     g_times.sleep_sum += slept;
     g_times.sleep_worst = std::max(g_times.sleep_worst, slept);
   }
   Mark(sl::PCLMarker::eSimulationStart);
+  return slept;
 }
 
 // ---- DLSS-G's options ----
@@ -921,12 +924,12 @@ void BeforePresent() {
   }
 }
 
-void AfterPresent() {
-  if (g_sl_new_token == nullptr || g_shut.load(std::memory_order_acquire)) return;
+double AfterPresent() {
+  if (g_sl_new_token == nullptr || g_shut.load(std::memory_order_acquire)) return 0;
   Mark(sl::PCLMarker::ePresentEnd);
   g_presented.fetch_add(1);
   g_presented_total.fetch_add(1, std::memory_order_relaxed);
-  BeginFrame(true);
+  return BeginFrame(true);
 }
 
 // Waiting for vertical sync would hold back DLSS-G's paced frames; while it generates it paces them itself.
@@ -939,34 +942,110 @@ UINT SyncFor(UINT asked) {
   return 0;
 }
 
-HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT sync, UINT flags) {
+// One sample spans two consecutive returns from the underlying Present (or Present1). Sleep after
+// the previous return belongs to this interval. Callback times overlap the partition below.
+struct PresentSample {
+  uint64_t frame = 0;
+  bool present1 = false;
+  double at = 0, total = 0, previous_post = 0, previous_sleep = 0, outside = 0, fp16 = 0, pre = 0, native = 0;
+  fp16swap::PresentTiming conversion{};
+  menutrace::CallbackTimes callbacks{};
+};
+
+struct PresentSamples {
+  PresentSample normal, worst, spikes[2];
+  unsigned spike_count = 0;
+};
+
+SRWLOCK g_samples_lock = SRWLOCK_INIT;
+PresentSamples g_samples;
+std::atomic<uint64_t> g_trace_frame{0};
+thread_local bool t_tracing_present = false;
+struct PreviousPresent {
+  uint64_t frame = 0;
+  IUnknown* swap = nullptr;
+  double returned = 0, end = 0, sleep = 0, average = 0;
+};
+thread_local PreviousPresent t_last_present;
+
+double TraceOrigin(double entry) {
+  static const double origin = entry;
+  return origin;
+}
+
+void KeepSample(const PresentSample& sample, double average) {
+  AcquireSRWLockExclusive(&g_samples_lock);
+  if (sample.total > g_samples.worst.total) g_samples.worst = sample;
+  if (sample.total > average * 1.5) {
+    if (g_samples.spike_count < std::size(g_samples.spikes)) g_samples.spikes[g_samples.spike_count++] = sample;
+  } else if (!g_samples.normal.frame || std::abs(sample.total - average) < std::abs(g_samples.normal.total - average)) {
+    g_samples.normal = sample;
+  }
+  ReleaseSRWLockExclusive(&g_samples_lock);
+}
+
+void ReportPresentSamples() {
+  AcquireSRWLockExclusive(&g_samples_lock);
+  const PresentSamples samples = g_samples;
+  g_samples = {};
+  ReleaseSRWLockExclusive(&g_samples_lock);
+  const auto report = [](const char* label, const PresentSample& s) {
+    Line("menu trace %s f=%llu t=%.3f ms %s total=%.3f prevPost=%.3f(sleep=%.3f) outside=%.3f fp16=%.3f(fence=%.3f space=%.3f pushed=%d) pre=%.3f native=%.3f | callbacks motion/status/osd=%.3f/%.3f/%.3f",
+         label, static_cast<unsigned long long>(s.frame), s.at, s.present1 ? "Present1" : "Present", s.total, s.previous_post, s.previous_sleep, s.outside, s.fp16, s.conversion.fence_ms,
+         s.conversion.space_ms, s.conversion.space_pushed ? 1 : 0, s.pre, s.native, s.callbacks.motion_ms, s.callbacks.status_ms, s.callbacks.osd_ms);
+  };
+  if (samples.normal.frame && samples.normal.frame != samples.worst.frame) report("normal", samples.normal);
+  for (unsigned i = 0; i < samples.spike_count; ++i)
+    if (samples.spikes[i].frame != samples.worst.frame) report("spike", samples.spikes[i]);
+  if (samples.worst.frame) report("worst", samples.worst);
+}
+
+template <typename Present>
+HRESULT FollowPresent(IUnknown* swap_chain, UINT sync, UINT flags, bool present1, Present present) {
   if (g_shut.load(std::memory_order_acquire) && swap_chain == g_game_swap_chain.load()) return S_OK;  // Streamline is shut down for the exit
-  if (swap_chain != g_game_swap_chain.load() || (flags & DXGI_PRESENT_TEST) != 0) return g_real_present(swap_chain, sync, flags);
-  hsf::fp16swap::BeforePresent(swap_chain);
+  if (swap_chain != g_game_swap_chain.load() || (flags & DXGI_PRESENT_TEST) != 0) return present(sync);
+  const bool outer = !t_tracing_present;
+  t_tracing_present = true;
+  const double entry = NowMs();
+  const double origin = TraceOrigin(entry);
+  fp16swap::PresentTiming conversion{};
+  hsf::fp16swap::BeforePresent(swap_chain, outer ? &conversion : nullptr);
+  const double prepared = NowMs();
   BeforePresent();
+  const UINT interval = SyncFor(sync);
   const double before = NowMs();
-  const HRESULT hr = g_real_present(swap_chain, SyncFor(sync), flags);
-  const double took = NowMs() - before;
-  g_times.present_sum += took;
-  g_times.present_worst = std::max(g_times.present_worst, took);
-  CountFrameTime();
-  AfterPresent();
+  const HRESULT hr = present(interval);
+  const double returned = NowMs();
+  const uint64_t frame = outer ? g_trace_frame.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+  const auto callbacks = outer ? menutrace::TakeCallbacks() : menutrace::CallbackTimes{};
+  g_times.present_sum += returned - before;
+  g_times.present_worst = std::max(g_times.present_worst, returned - before);
+  CountFrameTime(returned);
+  const double sleep = AfterPresent();
+  if (outer) {
+    const double gap = returned - t_last_present.returned;
+    const bool consecutive = t_last_present.frame + 1 == frame && t_last_present.swap == swap_chain && gap > 0 && gap <= 1000;
+    double average = 0;
+    if (consecutive) {
+      // The tail after the previous native return includes its AfterPresent, markers, and sleep.
+      const double previous_post = t_last_present.end - t_last_present.returned;
+      const double baseline = t_last_present.average > 0 ? t_last_present.average : gap;
+      KeepSample({frame, present1, returned - origin, gap, previous_post, t_last_present.sleep, entry - t_last_present.end,
+                  prepared - entry, before - prepared, returned - before, conversion, callbacks}, baseline);
+      average = baseline * 0.95 + gap * 0.05;
+    }
+    t_last_present = {frame, swap_chain, returned, NowMs(), sleep, average};
+    t_tracing_present = false;
+  }
   return hr;
 }
 
+HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swap_chain, UINT sync, UINT flags) {
+  return FollowPresent(swap_chain, sync, flags, false, [&](UINT interval) { return g_real_present(swap_chain, interval, flags); });
+}
+
 HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* swap_chain, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
-  if (g_shut.load(std::memory_order_acquire) && swap_chain == g_game_swap_chain.load()) return S_OK;
-  if (swap_chain != g_game_swap_chain.load() || (flags & DXGI_PRESENT_TEST) != 0) return g_real_present1(swap_chain, sync, flags, parameters);
-  hsf::fp16swap::BeforePresent(swap_chain);
-  BeforePresent();
-  const double before = NowMs();
-  const HRESULT hr = g_real_present1(swap_chain, SyncFor(sync), flags, parameters);
-  const double took = NowMs() - before;
-  g_times.present_sum += took;
-  g_times.present_worst = std::max(g_times.present_worst, took);
-  CountFrameTime();
-  AfterPresent();
-  return hr;
+  return FollowPresent(swap_chain, sync, flags, true, [&](UINT interval) { return g_real_present1(swap_chain, interval, flags, parameters); });
 }
 
 IUnknown* RealQueue(IUnknown* queue);
@@ -1575,6 +1654,7 @@ void Poll() {
     g_times.last = last;
     g_times.average = average;
   }
+  ReportPresentSamples();
 }
 
 void LogLine(const char* text) { Line("%s", text); }

@@ -1,8 +1,8 @@
-name: AUTO SWITCH effects-off test add-on
+name: Control menu frame timing diagnostic
 
 on:
   push:
-    branches: [hsf-dlss-wait-effects-test-build]
+    branches: [hsf-control-menu-trace]
   workflow_dispatch:
 
 permissions:
@@ -95,12 +95,15 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('generator discovery: initial scan and DLL load notifications')) {
             throw 'XeFG discovery build marker missing'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('menu trace')) {
+            throw 'Menu trace build marker missing'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload hsf.addon64
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-AUTO-SWITCH-effects-off-x64
+          name: HSF-Control-menu-trace-x64
           path: build/hsf.addon64
           if-no-files-found: error

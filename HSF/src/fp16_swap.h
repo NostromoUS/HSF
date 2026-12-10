@@ -22,8 +22,14 @@ bool Rewrite(DXGI_FORMAT& format);
 // on it at any resize; HSF hooks the class table too, so every copy made from it later carries HSF's methods.
 void Start(IUnknown* game, IUnknown* made, IUnknown* queue, IUnknown* real_queue, LineFn line, void* made_class_table = nullptr);
 
+struct PresentTiming {
+  double fence_ms = 0.0;
+  double space_ms = 0.0;
+  bool space_pushed = false;  // A colour-space push ran during this call.
+};
+
 // The game presents `game`: the FP16 frame goes into the real back buffer first.
-void BeforePresent(IUnknown* game);
+void BeforePresent(IUnknown* game, PresentTiming* timing = nullptr);
 
 // DXGI's own swap chain, made under Streamline's: HSF's colour space goes on it straight as well. Not held.
 void SetNative(IUnknown* native);
