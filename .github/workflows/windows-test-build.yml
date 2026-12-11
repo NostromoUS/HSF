@@ -1,0 +1,131 @@
+name: HSF main 9b3a8b7 clean Windows build
+
+on:
+  push:
+    branches: [hsf-main-clean-9b3a8b7]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out HSF
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Prepare NVIDIA Streamline SDK 2.14.1
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'streamline-sdk.zip'
+          $url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.1/streamline-sdk-v2.14.1.zip'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '92c4d954631a1710da86ca3fa8d5034f2b9503838c95fc4ae977ae149319781b') {
+            throw 'Streamline SDK checksum mismatch'
+          }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'streamline-sdk'
+          Expand-Archive $archive $unpacked
+          $library = Get-ChildItem $unpacked -Recurse -File -Filter 'sl.interposer.lib' |
+            Where-Object { $_.FullName -like '*\lib\x64\sl.interposer.lib' } | Select-Object -First 1
+          if (!$library) { throw 'Missing x64 Streamline import library' }
+          $sdk = $library.Directory.Parent.Parent.FullName
+          if (!(Test-Path (Join-Path $sdk 'include/sl.h'))) { throw 'Missing Streamline headers' }
+          New-Item -ItemType Junction -Path 'Streamline SDK' -Target $sdk | Out-Null
+
+      - name: Build the x64 add-on, helper and Monitor
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test --parallel 4 > build-output.txt 2>&1
+          if errorlevel 1 (
+            type build-output.txt
+            for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
+            exit /b 1
+          )
+          type build-output.txt
+
+      - name: Build the x86 add-on
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars32.bat" || exit /b 1
+          cmake -S HSF -B build32 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build32 --target hsf_addon --parallel 4 > build-output.txt 2>&1
+          if errorlevel 1 (
+            type build-output.txt
+            for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
+            exit /b 1
+          )
+          type build-output.txt
+
+      - name: Run offline tests
+        shell: cmd
+        run: |
+          powershell -NoProfile -File HSF/tools/guard.ps1 || exit /b 1
+          build\xmx_discovery_test.exe
+          if errorlevel 1 (
+            echo ::error::XeFG discovery test exited %ERRORLEVEL%
+            exit /b 1
+          )
+          build\sl_copies_test.exe || exit /b 1
+          build\sl_copies_test.exe --unstarted || exit /b 1
+          build\tensor_choice_test.exe || exit /b 1
+          build\monitor_link_test.exe || exit /b 1
+          build\session_test.exe || exit /b 1
+
+      - name: Check the built add-on
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'build/hsf.addon64'))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+              !([BitConverter]::ToUInt16($bytes, $pe + 22) -band 0x2000)) {
+            throw 'Expected an x64 Windows DLL'
+          }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('ReShade runtime: FP16 conversion output is HDR10')) {
+            throw 'HDR test build marker missing'
+          }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('waiting for the game''s DLSS data (AUTO SWITCH off)')) {
+            throw 'AUTO SWITCH effects-off test build marker missing'
+          }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('generator discovery: initial scan and DLL load notifications')) {
+            throw 'XeFG discovery build marker missing'
+          }
+          $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
+          "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Stage the update for an existing x64 installation
+        shell: pwsh
+        run: |
+          $support = "package/HSF_streamline"
+          $notices = "$support/licenses/HSF"
+          New-Item -ItemType Directory -Force $notices | Out-Null
+          Copy-Item build/hsf.addon64 package/
+          Copy-Item build/hsf-dlssg-helper64.exe,build/hsf-monitor.exe $support
+          Copy-Item LICENSE,THIRD_PARTY_NOTICES.md $notices
+          $thirdParty = Get-ChildItem HSF/third_party -File -Recurse |
+            Where-Object { $_.Name -match '^(LICENSE.*|OFL[.]txt)$' -or $_.Directory.Name -eq 'LICENSES' }
+          foreach ($file in $thirdParty) {
+            $relative = [IO.Path]::GetRelativePath($PWD.Path, $file.FullName)
+            $output = Join-Path $notices $relative
+            New-Item -ItemType Directory -Force (Split-Path $output) | Out-Null
+            Copy-Item $file.FullName $output
+          }
+          foreach ($path in @("package/hsf.addon64", "$support/hsf-dlssg-helper64.exe", "$support/hsf-monitor.exe")) {
+            $hash = (Get-FileHash -Algorithm SHA256 $path).Hash
+            "$path SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload the clean x64 update
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HSF-main-9b3a8b7-Windows-x64
+          path: package/
+          if-no-files-found: error
