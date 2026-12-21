@@ -1,8 +1,8 @@
-name: HSF Control-RR XeFG UI test
+name: HSF Control-RR BACKBUFFER_UITEXTURE test
 
 on:
   push:
-    branches: [hsf-rr-xefg-ui-test-build]
+    branches: [hsf-rr-backbuffer-ui-test-build]
   workflow_dispatch:
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test reflex2_turn_test flow_fit_test hdr_out_test --parallel 4 > build-output.txt 2>&1
+          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test reflex2_turn_test flow_fit_test hdr_out_test xmx_ui_test --parallel 4 > build-output.txt 2>&1
           if errorlevel 1 (
             type build-output.txt
             for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
@@ -80,6 +80,14 @@ jobs:
           build\session_test.exe || exit /b 1
           build\reflex2_turn_test.exe || exit /b 1
           build\flow_fit_test.exe || exit /b 1
+
+      - name: Test BACKBUFFER_UITEXTURE coverage and PQ packing on WARP
+        shell: pwsh
+        run: |
+          $output = & ./build/xmx_ui_test.exe
+          $result = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host "::notice::$_" }
+          if ($result -ne 0) { throw "Control-RR UI pass test failed with code $result" }
 
       - name: Test the HDR and SDR conversion shaders
         shell: pwsh
@@ -119,7 +127,7 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Control-RR: HDR10 bridge active')) {
             throw 'Missing Control-RR handoff'
           }
-          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Control-RR UI composition requests')) {
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Control-RR BACKBUFFER_UITEXTURE init')) {
             throw 'Missing Control-RR XeFG UI composition check'
           }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
@@ -150,7 +158,7 @@ jobs:
       - name: Upload the clean x64 update
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-0.13-Control-RR-XeFG-UI-PR24-x64
+          name: HSF-0.13-Control-RR-XeFG-BackbufferUI-PR24-x64
           path: package/
           if-no-files-found: error
 
