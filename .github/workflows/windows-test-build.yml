@@ -1,8 +1,8 @@
-name: HSF Control-RR HDR10 handoff test
+name: HSF Control-RR XeFG UI test
 
 on:
   push:
-    branches: [hsf-rr-handoff-test-build]
+    branches: [hsf-rr-xefg-ui-test-build]
   workflow_dispatch:
 
 permissions:
@@ -119,6 +119,9 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Control-RR: HDR10 bridge active')) {
             throw 'Missing Control-RR handoff'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Control-RR UI composition requests')) {
+            throw 'Missing Control-RR XeFG UI composition check'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
@@ -147,7 +150,7 @@ jobs:
       - name: Upload the clean x64 update
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-0.13-Control-RR-PR24-bd8ee71-x64
+          name: HSF-0.13-Control-RR-XeFG-UI-PR24-x64
           path: package/
           if-no-files-found: error
 
