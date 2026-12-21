@@ -6,7 +6,7 @@ Every file tracked in `HSF/`, and what it is for.
 
 | Target | Output | Sources |
 |---|---|---|
-| `hsf_addon` | `hsf.addon64` / `hsf.addon32` | `hsf_addon.cpp ui.cpp dlssg_remote.cpp dx9_bridge.cpp gpu_fence9.cpp vk_bridge.cpp vk_hook.cpp score.cpp depth.cpp hud.cpp dxgi_guard.cpp safe_try.cpp hsf_log.cpp`. The 64-bit build adds `dlssg_core.cpp hdr_out.cpp` and the D3D12 modules (`HSF_SL_GAME`): `sl_game.cpp sl_bring.cpp depth_fit.cpp ngx_input.cpp frame_checks.cpp compose.cpp debug_view.cpp`, and XeMFG's `xmx.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp`, and delay-loads `sl.interposer.dll`. |
+| `hsf_addon` | `hsf.addon64` / `hsf.addon32` | `hsf_addon.cpp ui.cpp dlssg_remote.cpp dx9_bridge.cpp gpu_fence9.cpp vk_bridge.cpp vk_hook.cpp score.cpp depth.cpp hud.cpp dxgi_guard.cpp safe_try.cpp hsf_log.cpp`. The 64-bit build adds `dlssg_core.cpp hdr_out.cpp` and the D3D12 modules (`HSF_SL_GAME`): `sl_game.cpp sl_bring.cpp depth_fit.cpp ngx_input.cpp frame_checks.cpp compose.cpp debug_view.cpp`, and XeMFG's `xmx.cpp xmx_ui.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp`, and delay-loads `sl.interposer.dll`. |
 | `hsf_dlssg_helper` | `hsf-dlssg-helper64.exe` (64-bit only) | `dlssg_helper.cpp dlssg_core.cpp hsf_log.cpp hdr_out.cpp compose.cpp frame_checks.cpp nvof_flow.cpp xmx.cpp xmx_discovery.cpp xmx_model.cpp lzma_dec.cpp hook_patch.cpp safe_try.cpp` |
 | `hsf_monitor` | `hsf-monitor.exe` (64-bit only) | `monitor/monitor.cpp monitor/canvas.cpp monitor/session.cpp monitor/recorder.cpp monitor/session_view.cpp monitor/pc_stats.cpp monitor/monitor.rc` |
 | `d3d12_scene` | `d3d12_scene.exe` (64-bit only, built only when the NGX SDK is in the Luma checkout next to HSF) | `tests/d3d12_scene.cpp` |
@@ -88,6 +88,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `reflex2/mouse.h`, `reflex2/mouse.cpp`, `reflex2/mouse_link.h`, `reflex2/mouse_reader.h`, `reflex2/mouse_reader.cpp` | Raw mouse motion, read by a second copy of the helper. |
 | `debug_view.h`, `debug_view.cpp` | The D3D12 DEPTH and MOTION views: exactly what DLSS-G was tagged with, drawn over the picture. |
 | `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on `nvngx_dlssg.dll`'s evaluate, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
+| `xmx_ui.h`, `xmx_ui.cpp` | Prepares the Control-RR HUD for XeFG from tagged UI coverage and HDR10 colour. |
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |
 | `xmx_model.h`, `xmx_model.cpp` | XeMFG's 3x to 6x: makes the 54 programs from Intel's own in memory (or finds them in the player's own MFGAdaUnlock add-on or MFG-Unlocker) and sets up the multi-frame model in `libxess_fg.dll`. Ported from MFGAdaUnlock-RenoDx and MFG-Unlocker (MIT). |
 | `xmx_tensor.h`, `xmx_tensor.cpp`, `xmx_tensor.rc`, `xmx_tensor_resource.h` | XeMFG on the tensor cores: XeFG's network programs replaced by CUDA kernels inside XeFG's own command list, with its shaders as the fallback. Ported from MFG-Unlocker (MIT). |
@@ -166,6 +167,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `gpu_reserve_test.cpp` | the GPU reserve's spike count and governor against a simple card model, and one live load reading |
 | `tensor_choice_test.cpp` | XeMFG's advice on tensor cores or shaders: strong, weak and equal tensor cores, hitches, no times, a new size or multiplier |
 | `lzma_test.cpp`, `lzma_fixture.h` | the LZMA decoder on streams made by Python's `lzma` module |
+| `xmx_ui_test.cpp` | Checks HUD coverage, HDR10 packing and translucent pixels on D3D12 WARP. |
 | `xmx_discovery_test.cpp` | Verifies startup and late DLL discovery, idle frame-loop behavior and how many frames XeMFG is asked for. |
 | `xmx_programs_test.cpp` | makes XeMFG's 54 programs from the `libxess_fg.dll` given on the command line, or finds them in a mod file (none of these is in the repo; `test.ps1` leaves it out) |
 | `mfg_unlock_test.cpp` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it; the driver compiles the rewritten program for an RTX 40 |

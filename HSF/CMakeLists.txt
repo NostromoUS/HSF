@@ -45,7 +45,7 @@ else()
   set(HSF_STREAMLINE "${CMAKE_SOURCE_DIR}/../Streamline SDK")
   # NVIDIA Optical Flow SDK 5.0 interface headers (NVIDIA's permissive licence, in each file). The engine itself is the driver's nvofapi64.dll.
   set(HSF_NVOF "${CMAKE_SOURCE_DIR}/third_party/nvof")
-  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
+  target_sources(hsf_addon PRIVATE src/compose.cpp src/frame_checks.cpp src/sl_game.cpp src/hook_patch.cpp src/sl_bring.cpp src/fp16_swap.cpp src/hdr_out.cpp src/debug_view.cpp src/depth_fit.cpp src/ngx_input.cpp src/ngx_vk.cpp src/nvof_flow.cpp src/xmx.cpp src/xmx_ui.cpp src/xmx_discovery.cpp src/xmx_model.cpp src/xmx_tensor.cpp src/xmx_tensor.rc src/lzma_dec.cpp src/mfg_unlock.cpp
                  src/reflex2/reflex2.cpp src/reflex2/warp.cpp src/reflex2/camera.cpp src/reflex2/feed.cpp src/reflex2/hud_capture.cpp src/reflex2/mouse.cpp src/reflex2/flow_camera.cpp)
   target_compile_definitions(hsf_addon PRIVATE HSF_SL_GAME)
   # Reflex 2's warp (src/reflex2) uses NVIDIA's NGX headers, which come with the Streamline SDK.
@@ -127,6 +127,9 @@ else()
   target_link_options(frame_checks_test PRIVATE "/ENTRY:wmainCRTStartup")
 
   # Offline test of the FP16 to HDR10 / sRGB pass for DLSS-G, no game needed (build\x64\hdr_out_test.exe).
+  add_executable(xmx_ui_test tests/xmx_ui_test.cpp src/xmx_ui.cpp)
+  target_link_libraries(xmx_ui_test PRIVATE d3d12 dxgi d3dcompiler)
+  target_link_options(xmx_ui_test PRIVATE "/ENTRY:wmainCRTStartup")
   add_executable(hdr_out_test tests/hdr_out_test.cpp src/hdr_out.cpp)
   target_link_libraries(hdr_out_test PRIVATE d3d12 dxgi d3dcompiler)
   target_link_options(hdr_out_test PRIVATE "/ENTRY:wmainCRTStartup")
