@@ -42,7 +42,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test reflex2_turn_test flow_fit_test frame_checks_test hdr_out_test --parallel 4 > build-output.txt 2>&1
+          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test reflex2_turn_test flow_fit_test hdr_out_test --parallel 4 > build-output.txt 2>&1
           if errorlevel 1 (
             type build-output.txt
             for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
@@ -80,18 +80,6 @@ jobs:
           build\session_test.exe || exit /b 1
           build\reflex2_turn_test.exe || exit /b 1
           build\flow_fit_test.exe || exit /b 1
-
-      - name: Test frame checks
-        shell: pwsh
-        run: |
-          $testOutput = & ./build/frame_checks_test.exe
-          $testOutput | Write-Host
-          $testOutput | Where-Object { $_ -match 'FAIL' } | ForEach-Object { Write-Host "::error::$_" }
-          if ($LASTEXITCODE -eq 2) {
-            Write-Host "::notice::No D3D12 device available for frame checks"
-            exit 0
-          }
-          if ($LASTEXITCODE -ne 0) { throw "Frame checks failed with code $LASTEXITCODE" }
 
       - name: Test the HDR and SDR conversion shaders
         shell: pwsh
@@ -162,3 +150,43 @@ jobs:
           name: HSF-0.13-Control-RR-PR24-bd8ee71-x64
           path: package/
           if-no-files-found: error
+
+  scene-cut-comparison:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check out this build
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out Hunter's original 0.13 main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: bd8ee717fe164b76fa11caf024544ca8f03f942a
+          path: upstream
+          persist-credentials: false
+      - name: Build both unchanged scene-cut tests with the same toolchain
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build --target frame_checks_test || exit /b 1
+          cmake -S upstream/HSF -B baseline -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build baseline --target frame_checks_test || exit /b 1
+      - name: Compare frame checks with upstream
+        shell: pwsh
+        run: |
+          powershell -NoProfile -File HSF/tools/guard.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Guard failed' }
+          $failures = 0
+          foreach ($version in @('baseline','build')) {
+            $output = & "./$version/frame_checks_test.exe"
+            $result = $LASTEXITCODE
+            $output | Write-Host
+            Write-Host "::notice::$version frame checks exited $result"
+            $output | Where-Object { $_ -match 'new scene:|presenter.s wait' } | ForEach-Object { Write-Host "::notice::$version $_" }
+            $output | Where-Object { $_ -match 'FAIL' } | ForEach-Object { Write-Host "::error::$version $_" }
+            if ($result -ne 0) { $failures++ }
+          }
+          if ($failures -gt 0) { throw "Frame checks failed on $failures of the two builds" }
