@@ -25,6 +25,9 @@
 
 #include "hook_patch.h"
 #include "ngx_input.h"
+#ifdef HSF_SL_GAME
+#include "sl_bring.h"
+#endif
 #include "xmx_model.h"
 #include "xmx_discovery.h"
 #include "xmx_tensor.h"
@@ -55,8 +58,16 @@ void Line(const char* format, ...) {
 // limit, a failure), or XeFG's Execute refused. One line every 5 s while frames come, outside the 64-line limit: it is the one proof that XeFG
 // makes the frames, since a repeated frame looks the same to an fps counter.
 std::atomic<uint64_t> g_made{0}, g_repeated{0}, g_refused{0};
-// Real frames captured, and how many of them came with a HUD-less image, which XeFG uses to keep the UI still.
+// Count real inputs separately from requests to compose the UI on generated frames.
 std::atomic<uint64_t> g_captured{0}, g_hudless{0};
+std::atomic<uint64_t> g_ui_requests{0};
+uint64_t BridgeGeneration() {
+#ifdef HSF_SL_GAME
+  return slbring::ControlRRBufferGeneration();
+#else
+  return 0;  // The standalone helper never presents through Control-RR.
+#endif
+}
 // XeFG's GPU time (GpuTimer): the sum and how many generated frames it covers, since the last line.
 std::atomic<uint64_t> g_gpu_ns{0}, g_gpu_count{0};
 uint64_t g_stats_tick = 0;
@@ -106,6 +117,11 @@ void Stats() {
            static_cast<unsigned long long>(made - g_stats_made), timed != 0 ? static_cast<double>(gpu_ns) / static_cast<double>(timed) / 1e6 : 0.0, static_cast<unsigned long long>(repeated - g_stats_repeated),
            static_cast<unsigned long long>(refused - g_stats_refused), static_cast<unsigned long long>(hudless - g_stats_hudless),
            static_cast<unsigned long long>(captured - g_stats_captured));
+  const uint64_t requests = g_ui_requests.exchange(0, std::memory_order_relaxed);
+  if (requests || BridgeGeneration()) {
+    const size_t length = strlen(text);
+    snprintf(text + length, sizeof(text) - length, ", Control-RR UI composition requests: %llu", static_cast<unsigned long long>(requests));
+  }
   // How many of XeFG's network programs ran on the tensor cores, of those that can. Nothing is added when they are not used.
   const tensor::Status cores = tensor::Snapshot();
   const uint64_t launches = cores.launches - g_stats_launches, shaders = cores.fallbacks - g_stats_fallbacks;
@@ -283,8 +299,20 @@ constexpr uint32_t kMaxFrames = 5;
 struct Copies {
   ComPtr<ID3D12Resource> backbuffer, depth, motion, hudless;
   FrameData data{};
+  uint64_t ui_generation{};
   bool valid{};
 };
+
+// The bridge encodes both full-size images to HDR10. Never compare the final
+// frame with a missing, placeholder, or still-linear HUD-less capture.
+bool MatchingControlRRInputs(const FrameData& frame, uint32_t width, uint32_t height) {
+  const auto matches = [=](const Input& image) {
+    if (!image.resource || image.width != width || image.height != height) return false;
+    const auto format = image.resource->GetDesc().Format;
+    return format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+  };
+  return width > 1 && height > 1 && matches(frame.hudless) && matches(frame.backbuffer);
+}
 // XeFG's own GPU time for each generated frame, for the log. A slot is read back when its turn comes again, 64 generated frames later, and never
 // waited for. A failure to make it only leaves the time out of the log.
 class GpuTimer {
@@ -845,8 +873,9 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     state.lastCaptureMs = now;
     state.current ^= 1;
     auto& next = state.frames[state.current];
+    auto* hudless = Resource(params, "DLSSG.HUDLess");
     if (!Capture(device, list, next.backbuffer, backbuffer, kBackbufferState) || !Capture(device, list, next.depth, depth, kInputState) ||
-        !Capture(device, list, next.motion, motion, kInputState) || !Capture(device, list, next.hudless, Resource(params, "DLSSG.HUDLess"), kInputState)) {
+        !Capture(device, list, next.motion, motion, kInputState) || !Capture(device, list, next.hudless, hudless, kInputState)) {
       Fail("input copies");
       state.failed = true;
       return false;
@@ -858,6 +887,8 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     data.motion = Describe(next.motion.Get());
     MatchDepthAndMotion(params, data);
     data.hudless = Describe(next.hudless.Get());
+    const uint64_t bridge = hudless && hudless != backbuffer ? BridgeGeneration() : 0;
+    next.ui_generation = bridge && MatchingControlRRInputs(data, state.width, state.height) ? bridge : 0;
     g_captured.fetch_add(1, std::memory_order_relaxed);
     if (next.hudless) g_hudless.fetch_add(1, std::memory_order_relaxed);
     void* projection = nullptr;
@@ -897,7 +928,12 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     execute.outputs = outputs;
     execute.outputBases = bases;
     execute.outputCount = static_cast<uint8_t>(frameCount);
-    execute.uiComposition = 0;  // the back buffer alone; HSF's HUD handling is plan step 6
+    // XeFG's native composition needs matching HUD-less images on both real frames.
+    // Check the live bridge again for each output, including later outputs at 3x and above.
+    if (next.ui_generation && next.ui_generation == previous.ui_generation && next.ui_generation == BridgeGeneration()) {
+      execute.uiComposition = 1;
+      g_ui_requests.fetch_add(1, std::memory_order_relaxed);
+    }
     execute.firstFrame = frameIndex - 1;
     execute.frameCount = 1;
     state.timer.Begin(device, list);
