@@ -39,21 +39,44 @@ ComPtr<ID3D12Resource> Make(ID3D12Device* device, D3D12_HEAP_TYPE heap, D3D12_RE
   return resource;
 }
 
-void Transfer(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, ID3D12Resource* buffer, UINT index, bool upload) {
+void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Transition = {texture, 0, from, to};
+  list->ResourceBarrier(1, &barrier);
+}
+
+void Transfer(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, ID3D12Resource* buffer, UINT index, bool upload,
+              D3D12_RESOURCE_STATES source_state = UI_WRITE) {
   D3D12_TEXTURE_COPY_LOCATION tex{texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
   D3D12_TEXTURE_COPY_LOCATION buf{buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
   buf.PlacedFootprint = {index * STRIDE, {texture->GetDesc().Format, W, H, 1, PITCH}};
-  D3D12_RESOURCE_BARRIER barrier{};
-  barrier.Transition = {texture, 0, UI_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
   if (upload) {
     list->CopyTextureRegion(&tex, 0, 0, 0, &buf, nullptr);
-    barrier.Transition = {texture, 0, D3D12_RESOURCE_STATE_COPY_DEST, UI_READ};
+    Transition(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, UI_READ);
   } else {
-    list->ResourceBarrier(1, &barrier);
+    Transition(list, texture, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyTextureRegion(&buf, 0, 0, 0, &tex, nullptr);
-    barrier.Transition = {texture, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, UI_WRITE};
+    Transition(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state);
   }
-  list->ResourceBarrier(1, &barrier);
+}
+
+bool CheckRGBA8(const D3D12_RESOURCE_DESC& valid) {
+  using hsf::xmx::controlui::CanUseRGBA8;
+  if (!CanUseRGBA8(valid, W, H) || CanUseRGBA8(valid, W + 1, H) || CanUseRGBA8(valid, W, H + 1)) return false;
+  const auto rejects = [&](auto change) {
+    auto d = valid;
+    change(d);
+    return !CanUseRGBA8(d, W, H);
+  };
+  return rejects([](auto& d) { d.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; }) &&
+         rejects([](auto& d) { d.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS; }) &&
+         rejects([](auto& d) { d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; }) &&
+         rejects([](auto& d) { d.Format = HDR; }) &&
+         rejects([](auto& d) { d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D; }) &&
+         rejects([](auto& d) { d.DepthOrArraySize = 2; }) &&
+         rejects([](auto& d) { d.MipLevels = 2; }) &&
+         rejects([](auto& d) { d.SampleDesc.Count = 4; }) &&
+         rejects([](auto& d) { d.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE; });
 }
 }  // namespace
 
@@ -81,11 +104,20 @@ int wmain() try {
   const auto back = Make(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, HDR);
   const auto scene = Make(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, HDR);
   const auto ui = Make(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, DXGI_FORMAT_R8G8B8A8_UNORM);
+  if (!CheckRGBA8(ui->GetDesc())) {
+    std::puts("FAIL RGBA8 input validation");
+    return 1;
+  }
+  const auto raw_ui = Make(device.Get(), D3D12_HEAP_TYPE_DEFAULT, UI_READ, DXGI_FORMAT_R8G8B8A8_UNORM);
   const auto out = Make(device.Get(), D3D12_HEAP_TYPE_DEFAULT, UI_WRITE, HDR);
   const auto up = Make(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
   const auto down = Make(device.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
   // Straddle each rounding boundary of 2-bit alpha. UI RGB is deliberately unrelated to the display colours.
   constexpr UINT alpha[W] = {0, 42, 43, 127, 128, 212, 213, 255};
+  const auto pixel = [&](UINT x, UINT y) {
+    const UINT a = alpha[x];
+    return (a / (2 + y)) | ((a / 4) << 8) | ((a - a / 5) << 16) | (a << 24);
+  };
   void* data = nullptr;
   Check(up->Map(0, nullptr, &data));
   for (UINT y = 0; y < H; ++y) {
@@ -93,13 +125,20 @@ int wmain() try {
     for (UINT x = 0; x < W; ++x) {
       row[x] = 750u | (480u << 10) | (240u << 20) | (3u << 30);
       row[STRIDE / 4 + x] = 300u | (570u << 10) | (900u << 20) | (3u << 30);
-      row[2 * STRIDE / 4 + x] = 0x0000ff00u | (alpha[x] << 24);
+      row[2 * STRIDE / 4 + x] = pixel(x, y);
     }
   }
   up->Unmap(0, nullptr);
   Transfer(list.Get(), back.Get(), up.Get(), 0, true);
   Transfer(list.Get(), scene.Get(), up.Get(), 1, true);
   Transfer(list.Get(), ui.Get(), up.Get(), 2, true);
+  // The native path copies every channel of the original texture without the A2 conversion.
+  Transition(list.Get(), ui.Get(), UI_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Transition(list.Get(), raw_ui.Get(), UI_READ, D3D12_RESOURCE_STATE_COPY_DEST);
+  list->CopyResource(raw_ui.Get(), ui.Get());
+  Transition(list.Get(), raw_ui.Get(), D3D12_RESOURCE_STATE_COPY_DEST, UI_READ);
+  Transition(list.Get(), ui.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, UI_READ);
+  Transfer(list.Get(), raw_ui.Get(), down.Get(), 2, false, UI_READ);
   for (UINT i = 0; i < 2; ++i) {
     pass.Record(list.Get(), i, back.Get(), i ? nullptr : scene.Get(), ui.Get(), out.Get());
     Transfer(list.Get(), out.Get(), down.Get(), i, false);
@@ -116,6 +155,16 @@ int wmain() try {
                                      {{0, 0, 0}, {250, 160, 80}, {500, 320, 160}, {750, 480, 240}}};
   Check(down->Map(0, nullptr, &data));
   bool ok = true;
+  for (UINT y = 0; y < H; ++y) {
+    const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const char*>(data) + 2 * STRIDE + y * PITCH);
+    for (UINT x = 0; x < W; ++x) {
+      if (row[x] != pixel(x, y)) {
+        std::printf("FAIL RGBA8 copy pixel %u,%u: got %08x expected %08x\n", x, y, row[x], pixel(x, y));
+        ok = false;
+      }
+    }
+  }
+  if (ok) std::puts("Control-RR RGBA8 validation and exact colour and alpha copy passed");
   for (UINT i = 0; i < 2; ++i) {
     for (UINT y = 0; y < H; ++y) {
       const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const char*>(data) + i * STRIDE + y * PITCH);

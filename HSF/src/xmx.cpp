@@ -62,6 +62,7 @@ std::atomic<uint64_t> g_made{0}, g_repeated{0}, g_refused{0};
 // Count real inputs separately from requests to compose the UI on generated frames.
 std::atomic<uint64_t> g_captured{0}, g_hudless{0};
 std::atomic<uint64_t> g_ui_inputs{0}, g_ui_requests{0}, g_ui_generated{0};
+std::atomic<uint64_t> g_rgba8_requests{0}, g_rgba8_generated{0};
 uint64_t BridgeGeneration() {
 #ifdef HSF_SL_GAME
   return slbring::ControlRRBufferGeneration();
@@ -121,10 +122,13 @@ void Stats() {
   const uint64_t requests = g_ui_requests.exchange(0, std::memory_order_relaxed);
   const uint64_t ui_inputs = g_ui_inputs.exchange(0, std::memory_order_relaxed);
   const uint64_t ui_generated = g_ui_generated.exchange(0, std::memory_order_relaxed);
+  const uint64_t rgba8_requests = g_rgba8_requests.exchange(0, std::memory_order_relaxed);
+  const uint64_t rgba8_generated = g_rgba8_generated.exchange(0, std::memory_order_relaxed);
   if (requests || ui_inputs || BridgeGeneration()) {
     const size_t length = strlen(text);
-    snprintf(text + length, sizeof(text) - length, ", Control-RR DLSSG.UI on %llu real frames, BACKBUFFER_UITEXTURE: %llu requests, %llu generated",
-             static_cast<unsigned long long>(ui_inputs), static_cast<unsigned long long>(requests), static_cast<unsigned long long>(ui_generated));
+    snprintf(text + length, sizeof(text) - length, ", Control-RR DLSSG.UI on %llu real frames, BACKBUFFER_UITEXTURE: %llu requests, %llu generated (native RGBA8: %llu/%llu)",
+             static_cast<unsigned long long>(ui_inputs), static_cast<unsigned long long>(requests), static_cast<unsigned long long>(ui_generated),
+             static_cast<unsigned long long>(rgba8_generated), static_cast<unsigned long long>(rgba8_requests));
   }
   // How many of XeFG's network programs ran on the tensor cores, of those that can. Nothing is added when they are not used.
   const tensor::Status cores = tensor::Snapshot();
@@ -305,6 +309,7 @@ struct Copies {
   ComPtr<ID3D12Resource> backbuffer, depth, motion, hudless, ui;
   FrameData data{};
   uint64_t ui_generation{};
+  bool rgba8{};
   bool valid{};
 };
 
@@ -389,7 +394,7 @@ struct State {
   HMODULE fg{};
   uint32_t width{}, height{}, flags{};
   DXGI_FORMAT format{};
-  bool control_ui{}, ui_disabled{};
+  bool control_ui{}, ui_disabled{}, rgba8_disabled{};
 #ifdef HSF_SL_GAME
   controlui::Pass ui_pass;
   bool ui_ready{};
@@ -908,11 +913,26 @@ ID3D12Resource* ControlUI(const Parameter* params, ID3D12Resource* back, ID3D12R
   return valid ? ui : nullptr;
 }
 
-// Read the bridge's UI directly as an SRV. It is tagged eValidUntilPresent in
-// PIXEL | NON_PIXEL_SHADER_RESOURCE. Only our packed RGB10A2 texture is retained.
-bool PackControlUI(ID3D12GraphicsCommandList* list, Copies& frame, ID3D12Resource* ui) {
+// Control-RR tags UI as valid until Present. Preserve two real frames without
+// retaining a borrowed texture that the game can overwrite on the next frame.
+bool CaptureControlUI(ID3D12GraphicsCommandList* list, Copies& frame, ID3D12Resource* ui) {
   auto& state = Get();
   auto* device = state.device.Get();
+  if (!state.rgba8_disabled && controlui::CanUseRGBA8(ui->GetDesc(), state.width, state.height)) {
+    // The bridge tags this input in state 0xc0. Capture also handles compute lists.
+    if (Capture(device, list, frame.ui, ui, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)) {
+      frame.data.ui = Describe(frame.ui.Get());
+      frame.rgba8 = true;
+      return true;
+    }
+    state.rgba8_disabled = true;
+    Line("Control-RR native RGBA8 copy failed, using packed RGB10A2 UI");
+  }
+  // The packed path needs a UAV. Never write through a previous RGBA8 snapshot.
+  if (frame.ui && frame.ui->GetDesc().Format != DXGI_FORMAT_R10G10B10A2_UNORM) {
+    state.retired.Push(std::move(frame.ui), state.pairs);
+    frame.ui.Reset();
+  }
   if (!state.ui_ready) {
     const HRESULT hr = state.ui_pass.Init(device);
     if (FAILED(hr)) {
@@ -961,9 +981,10 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   bool control_ui = false;
 #ifdef HSF_SL_GAME
   auto* ui = bridge && requestedIndex == 1 ? ControlUI(params, backbuffer, interpolated, hudless) : nullptr;
-  // Once initialized, keep mode 2 across menu gaps. The per-output switch
-  // stays off until two matching UI inputs are available again.
-  control_ui = bridge && !state.ui_disabled && IsHdr10(interpolated->GetDesc().Format) && (ui || state.control_ui);
+  // Mode 2 requires UI for both real frames. Only the first evaluation of a
+  // pair carries the input. Use the ordinary context across gaps in UI tags.
+  control_ui = bridge && !state.ui_disabled && IsHdr10(interpolated->GetDesc().Format) &&
+               (requestedIndex == 1 ? ui != nullptr : state.control_ui);
 #endif
   // Prepare sets `failed` itself when retrying cannot help.
   if (!Prepare(list, params, interpolated->GetDesc(), control_ui)) return false;
@@ -1004,10 +1025,11 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     MatchDepthAndMotion(params, data);
     data.hudless = Describe(next.hudless.Get());
     next.ui_generation = 0;
+    next.rgba8 = false;
 #ifdef HSF_SL_GAME
     state.retired_passes.Collect(state.pairs);
     if (ui && state.control_ui && bridge == BridgeGeneration()) {
-      if (PackControlUI(list, next, ui)) next.ui_generation = bridge;
+      if (CaptureControlUI(list, next, ui)) next.ui_generation = bridge;
       else state.ui_disabled = true;
     }
 #endif
@@ -1029,8 +1051,11 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   // Without a pair the real frame is shown again.
   bool generated = false;
   auto idle = policy::Idle::None;
-  if (!previous.valid) idle = policy::Idle::NoPair;
+  if (!previous.valid || !next.valid) idle = policy::Idle::NoPair;
   else if (next.data.reset != 0) idle = policy::Idle::GameReset;
+  else if (state.control_ui && (state.ui_disabled || !next.ui_generation || next.ui_generation != previous.ui_generation ||
+           next.ui_generation != BridgeGeneration() || next.rgba8 != previous.rgba8 ||
+           !next.data.ui.resource || !previous.data.ui.resource)) idle = policy::Idle::NoPair;
   else if (!state.control_ui && (next.hudless != nullptr) != (previous.hudless != nullptr)) idle = policy::Idle::HudlessChanged;
   else {
     ExecuteParams execute{};
@@ -1054,12 +1079,14 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     // scene differences or pass a stale UI texture across a gap or resize.
     if (state.control_ui) {
       execute.previous.hudless = execute.next.hudless = {};
-      if (!state.ui_disabled && next.ui_generation && next.ui_generation == previous.ui_generation &&
-          next.ui_generation == BridgeGeneration() && execute.previous.ui.resource && execute.next.ui.resource) {
-        execute.uiComposition = 1;
-        g_ui_requests.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        execute.previous.ui = execute.next.ui = {};
+      execute.uiComposition = 1;
+      g_ui_requests.fetch_add(1, std::memory_order_relaxed);
+      if (next.rgba8) {
+        g_rgba8_requests.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> announced{false};
+        if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true, std::memory_order_relaxed)) {
+          Line("Control-RR native RGBA8 UI: submitting two R8G8B8A8_UNORM frames to XeFG without conversion");
+        }
       }
     }
     execute.firstFrame = frameIndex - 1;
@@ -1073,10 +1100,19 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
       result = Guarded(reinterpret_cast<unsigned char*>(state.fg) + kExecuteRva, state.context, list, &execute);
     }
     state.timer.End(list, tag);
-    if (execute.uiComposition && result == 0) g_ui_generated.fetch_add(1, std::memory_order_relaxed);
+    if (execute.uiComposition && result == 0) {
+      g_ui_generated.fetch_add(1, std::memory_order_relaxed);
+      if (next.rgba8) g_rgba8_generated.fetch_add(1, std::memory_order_relaxed);
+    }
     if (state.control_ui && result < 0 && result != -100000) {
-      state.ui_disabled = true;
-      Line("Control-RR BACKBUFFER_UITEXTURE rejected (%d), returning to default XeFG", result);
+      if (next.rgba8) {
+        state.rgba8_disabled = true;
+        next.valid = false;  // No retry on the remaining outputs. Wait for two packed frames.
+        Line("Control-RR native RGBA8 UI rejected (%d), falling back to packed RGB10A2 UI", result);
+      } else {
+        state.ui_disabled = true;
+        Line("Control-RR BACKBUFFER_UITEXTURE rejected (%d), returning to default XeFG", result);
+      }
     }
     if (result < 0) {
       idle = policy::Idle::ExecuteError;

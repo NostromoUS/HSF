@@ -8,8 +8,7 @@
 
 namespace hsf::xmx::controlui {
 
-// Speedlemur preserves Control's native UI format. We need a four-channel view
-// with readable alpha. Its RGB transfer function is deliberately irrelevant.
+// The HDR10 packing fallback reads the alpha channel of Control's UI.
 constexpr DXGI_FORMAT AlphaView(DXGI_FORMAT format) {
   switch (format) {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -32,6 +31,13 @@ inline bool Usable(const D3D12_RESOURCE_DESC& d, UINT width, UINT height) {
   return width > 1 && height > 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
          d.Width == width && d.Height == height && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1 &&
          !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && AlphaView(d.Format) != DXGI_FORMAT_UNKNOWN;
+}
+
+// Match only the exact Control-RR texture we observed at NGX. Capture uses
+// CopyResource into a single-mip texture, preserving all four UNORM channels.
+inline bool CanUseRGBA8(const D3D12_RESOURCE_DESC& d, UINT width, UINT height) {
+  return d.Format == DXGI_FORMAT_R8G8B8A8_UNORM && d.MipLevels == 1 && d.SampleDesc.Quality == 0 &&
+         Usable(d, width, height);
 }
 
 class Pass {
