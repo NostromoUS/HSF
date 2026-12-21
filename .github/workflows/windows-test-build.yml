@@ -84,7 +84,9 @@ jobs:
       - name: Test frame checks
         shell: pwsh
         run: |
-          & ./build/frame_checks_test.exe
+          $testOutput = & ./build/frame_checks_test.exe
+          $testOutput | Write-Host
+          $testOutput | Where-Object { $_ -match 'FAIL' } | ForEach-Object { Write-Host "::error::$_" }
           if ($LASTEXITCODE -eq 2) {
             Write-Host "::notice::No D3D12 device available for frame checks"
             exit 0
@@ -94,7 +96,9 @@ jobs:
       - name: Test the HDR and SDR conversion shaders
         shell: pwsh
         run: |
-          & ./build/hdr_out_test.exe
+          $testOutput = & ./build/hdr_out_test.exe
+          $testOutput | Write-Host
+          $testOutput | Where-Object { $_ -match 'FAIL' } | ForEach-Object { Write-Host "::error::$_" }
           if ($LASTEXITCODE -eq 2) {
             Write-Host "::notice::No D3D12 device available for shader test"
             exit 0
