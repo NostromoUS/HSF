@@ -751,7 +751,7 @@ HMODULE Offer(IDXGIFactory* native, IDXGIFactory2* factory, int slot, HWND windo
   const HMODULE rr = GetModuleHandleW(L"renodx-control-rr.addon64");
   if (!rr || GetModuleHandleW(L"Control_DX12.exe") != GetModuleHandleW(nullptr)) return nullptr;
   // Never give a second add-on a table already wrapped by HSF's FP16 GetBuffer.
-  if (g_swap_chains.load() != 0 && !chain.load()) return nullptr;
+  if (g_swap_chains.load() != 0 && !chain.load() && !unverified.load()) return nullptr;
   const HMODULE wrapper = Module(g_table);
   if (!wrapper || !GetProcAddress(wrapper, "ReShadeRegisterAddon") || !HdrWindow(native, window)) {
     Line("Control-RR: no matching HDR window and ReShade wrapper; keeping HSF conversion");
@@ -779,7 +779,7 @@ HMODULE Offer(IDXGIFactory* native, IDXGIFactory2* factory, int slot, HWND windo
 // Streamline. Private data written on that proxy reaches the physical chain too.
 // Keep the real tag intact and answer only ReShade's query on this one proxy.
 HRESULT STDMETHODCALLTYPE ReadData(IDXGIObject* object, REFGUID guid, UINT* size, void* data) {
-  if (object == chain.load() && IsEqualGUID(guid, fp16swap::SKID_SWAP_CHAIN_COLOR_SPACE) && size) {
+  if (object == chain.load() && IsEqualGUID(guid, fp16swap::SKID_SWAP_CHAIN_COLOR_SPACE) && size && !unverified.load()) {
     const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
     if (caller - reinterpret_cast<uintptr_t>(reshade.lpBaseOfDll) < reshade.SizeOfImage) {
       const DXGI_COLOR_SPACE_TYPE linear = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
@@ -794,26 +794,33 @@ HRESULT STDMETHODCALLTYPE ReadData(IDXGIObject* object, REFGUID guid, UINT* size
   return original_data(object, guid, size, data);
 }
 
-bool Verify(IUnknown* made, HMODULE rr) {
-  ComPtr<IDXGISwapChain3> swap;
+bool MatchingBuffers(IDXGISwapChain3* swap) {
   DXGI_SWAP_CHAIN_DESC1 desc{};
-  if (FAILED(made->QueryInterface(IID_PPV_ARGS(&swap))) || FAILED(swap->GetDesc1(&desc)) ||
-      desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM) return false;
-  void** const table = *reinterpret_cast<void***>(swap.Get());
-  for (int slot : {GET_BUFFER, SLOT_PRESENT, SLOT_PRESENT1, RESIZE_BUFFERS})
-    if (Module(table[slot]) != rr) return false;
-  // Only a live bridge gives non-Streamline callers an FP16 surrogate. Do not
-  // retain it, since Control resizes twice on its way to the main menu.
+  if (FAILED(swap->GetDesc1(&desc)) || desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM) return false;
+  // Only a live bridge gives non-Streamline callers an FP16 surrogate.
+  // Keep no reference across a resize.
   ComPtr<ID3D12Resource> surface;
   if (FAILED(swap->GetBuffer(0, IID_PPV_ARGS(&surface)))) return false;
   const auto view = surface->GetDesc();
-  if (view.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || view.Width != desc.Width || view.Height != desc.Height) return false;
+  return view.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && view.Width == desc.Width && view.Height == desc.Height;
+}
+
+bool Verify(IUnknown* made, HMODULE rr) {
+  ComPtr<IDXGISwapChain3> swap;
+  if (FAILED(made->QueryInterface(IID_PPV_ARGS(&swap)))) return false;
+  void** const table = *reinterpret_cast<void***>(swap.Get());
+  for (int slot : {GET_BUFFER, SLOT_PRESENT, SLOT_PRESENT1, RESIZE_BUFFERS})
+    if (Module(table[slot]) != rr) return false;
+  if (!MatchingBuffers(swap.Get())) return false;
   if (!data_table) {
     original_data = reinterpret_cast<PrivateDataFn>(table[GET_PRIVATE_DATA]);
-    if (WriteSlot(table, GET_PRIVATE_DATA, reinterpret_cast<void*>(&ReadData))) data_table = table;
+    if (original_data && WriteSlot(table, GET_PRIVATE_DATA, reinterpret_cast<void*>(&ReadData))) data_table = table;
   }
-  if (table[GET_PRIVATE_DATA] != reinterpret_cast<void*>(&ReadData))
+  if (table[GET_PRIVATE_DATA] != reinterpret_cast<void*>(&ReadData)) {
+    // Publishing PQ without the separate ReShade view would label its linear input as PQ.
     Line("Control-RR: could not expose the FP16 colour space to ReShade");
+    return false;
+  }
   chain.store(swap.Get());
   Line("Control-RR: HDR10 bridge active; game and ReShade FP16, Streamline RGB10A2, HSF conversion off");
   return true;
@@ -821,6 +828,7 @@ bool Verify(IUnknown* made, HMODULE rr) {
 
 void Stop() {
   chain.store(nullptr);
+  unverified.store(false);
   if (data_table && data_table[GET_PRIVATE_DATA] == reinterpret_cast<void*>(&ReadData))
     WriteSlot(data_table, GET_PRIVATE_DATA, reinterpret_cast<void*>(original_data));
   data_table = nullptr;
@@ -1794,6 +1802,15 @@ void Start(const wchar_t* log_path, const wchar_t* folder, const StartOptions& o
       Line("NVIDIA's NGX loaded early for ReLimiter, which hooks it only as it starts: %s (%ls)", ngx != nullptr ? "yes" : "no", dll.c_str());
     }
   }
+}
+
+void CheckBridgeBuffers(void* native) {
+  if (!native || native != controlrr::chain.load()) return;
+  auto* swap = static_cast<IDXGISwapChain3*>(native);
+  const bool mismatch = !controlrr::MatchingBuffers(swap);
+  if (!mismatch) fp16swap::PrepareBridgeOutput(swap, &Line);
+  if (controlrr::unverified.exchange(mismatch) != mismatch)
+    Line(mismatch ? "Control-RR: buffer mismatch after resize; FG paused" : "Control-RR: bridge buffers recovered");
 }
 
 void NoteDevice(void* device) {
