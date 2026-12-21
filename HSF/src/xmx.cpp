@@ -859,6 +859,25 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
 }
 
 #ifdef HSF_SL_GAME
+const char* UIFormatName(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_UNKNOWN: return "unknown";
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return "R8G8B8A8_TYPELESS";
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return "B8G8R8A8_TYPELESS";
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return "R10G10B10A2_TYPELESS";
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return "R16G16B16A16_TYPELESS";
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+    case DXGI_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM";
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+    case DXGI_FORMAT_R16G16B16A16_UNORM: return "R16G16B16A16_UNORM";
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return "R32G32B32A32_FLOAT";
+    default: return "unsupported";
+  }
+}
+
 // Streamline tags alone do not prove that the four-channel UI reached NGX.
 // Report the actual resource at Evaluate, including transitions from menu to gameplay.
 ID3D12Resource* ControlUI(const Parameter* params, ID3D12Resource* back, ID3D12Resource* output, ID3D12Resource* hudless) {
@@ -879,12 +898,12 @@ ID3D12Resource* ControlUI(const Parameter* params, ID3D12Resource* back, ID3D12R
   };
   auto* alpha = Resource(params, "DLSSG.UIAlpha");
   const Report current{d.Width, d.Height, d.Format, alpha ? alpha->GetDesc().Format : DXGI_FORMAT_UNKNOWN, valid};
-  static Report last{UINT64_MAX, 0, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, false};
+  static thread_local Report last{UINT64_MAX, 0, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, false};
   if (!(last == current)) {
     last = current;
-    Line("Control-RR DLSSG.UI=%s %llux%u DXGI format=%u, DLSSG.UIAlpha format=%u, %s",
+    Line("Control-RR DLSSG.UI=%s %llux%u DXGI format=%u (%s), DLSSG.UIAlpha format=%u, %s",
          ui ? "present" : "none", static_cast<unsigned long long>(d.Width), d.Height, static_cast<unsigned>(d.Format),
-         static_cast<unsigned>(current.alpha), valid ? "usable for BACKBUFFER_UITEXTURE" : "no compatible UI, composition off");
+         UIFormatName(d.Format), static_cast<unsigned>(current.alpha), valid ? "usable for BACKBUFFER_UITEXTURE" : "no compatible UI, composition off");
   }
   return valid ? ui : nullptr;
 }
