@@ -22,6 +22,9 @@ inline constexpr GUID SKID_SWAP_CHAIN_COLOR_SPACE = {0x18b57e4, 0x1493, 0x4953, 
 // Before the outer factory gives the converted output to ReShade's init_swapchain listeners.
 void PrepareOutput(IUnknown* made, LineFn line);
 
+// Control-RR has supplied its own FP16 surfaces and an HDR10 output.
+void PrepareBridgeOutput(IUnknown* made, LineFn line);
+
 // After the swap chain is made. `game` is the one the game holds, `made` Streamline's (the same with no wrapper), `queue` the queue the game
 // passed and `real_queue` the same under any wrapper. The swap chains are not held. `made_class_table` is the method table Streamline's swap
 // chain had when it was made: another add-on (ReLimiter's VSync control) may since have put a copy of it on the object, and may put a new copy

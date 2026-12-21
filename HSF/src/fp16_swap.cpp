@@ -475,6 +475,15 @@ bool Rewrite(DXGI_FORMAT& format) {
   return true;
 }
 
+void PrepareBridgeOutput(IUnknown* made, LineFn line) {
+  // The bridge owns the conversion and SetColorSpace1. Only publish the encoding
+  // of its verified 10-bit output to clients of the underlying DXGI swap chain.
+  ComPtr<IDXGISwapChain3> swap;
+  if (FAILED(made->QueryInterface(IID_PPV_ARGS(&swap)))) return;
+  const HRESULT hr = WriteTag(swap.Get(), DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+  line("Control-RR: HDR10 output metadata before ReShade init: 0x%08lx", hr);
+}
+
 void PrepareOutput(IUnknown* made, LineFn line) {
   if (!g_want.load() || !made) return;
   ComPtr<IDXGISwapChain3> swap;
