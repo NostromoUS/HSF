@@ -1,4 +1,4 @@
-name: GITC Uplift HDR highlight test
+name: GITC Uplift HDR and DLSS depth test
 on:
   push:
     branches: [ci/gitc-hdr-highlight-recovery]
@@ -6,7 +6,9 @@ permissions:
   contents: read
 jobs:
   build:
-    if: "!startsWith(github.event.head_commit.message, '[verify]')"
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact-id }}
+      digest: ${{ steps.package.outputs.artifact-digest }}
     runs-on: windows-2025
     timeout-minutes: 25
     defaults:
@@ -56,32 +58,36 @@ jobs:
           New-Item -ItemType Directory -Path out | Out-Null
           Copy-Item uplift/build/release/gitc-uplift.addon64, uplift/LICENSE, uplift/THIRD_PARTY_NOTICES.md out/
           Get-FileHash out/gitc-uplift.addon64 -Algorithm SHA256 | Format-List
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - id: package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: GITC-Uplift-2.1.0-HDR-highlight-recovery-x64
+          name: GITC-Uplift-2.1.0-HDR-DLSS-Depth-x64
           path: out/
           if-no-files-found: error
           retention-days: 14
 
   verify:
-    if: startsWith(github.event.head_commit.message, '[verify]')
+    needs: build
+    env:
+      ARTIFACT: ${{ needs.build.outputs.artifact }}
+      DIGEST: ${{ needs.build.outputs.digest }}
     runs-on: windows-2025
     timeout-minutes: 8
     permissions:
       actions: read
       contents: read
     steps:
-      - name: Fetch the original test artifact
+      - name: Fetch the test artifact
         shell: cmd
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api repos/NostromoUS/HSF/actions/artifacts/17535959939/zip > test.zip
-      - name: Check archive, Windows x64 exports and recovery toggle
+        run: gh api repos/NostromoUS/HSF/actions/artifacts/%ARTIFACT%/zip > test.zip
+      - name: Check archive, Windows x64 exports and both test toggles
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $hash = (Get-FileHash test.zip -Algorithm SHA256).Hash
-          if ($hash -ne '0923148be7e1f7c076877fe0c17b82224df453c16e3093edca0e9560b1347991') { throw "Unexpected ZIP hash $hash" }
+          if ($hash -ne ($env:DIGEST -replace '^sha256:', '')) { throw "Unexpected ZIP hash $hash" }
           Expand-Archive test.zip -DestinationPath package
           $files = (Get-ChildItem package -Recurse -File).Name | Sort-Object
           if (($files -join ',') -ne 'gitc-uplift.addon64,LICENSE,THIRD_PARTY_NOTICES.md') { throw "Unexpected files $files" }
@@ -90,7 +96,7 @@ jobs:
           $pe = [BitConverter]::ToInt32($bytes, 60)
           if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, ($pe+4)) -ne 0x8664 -or !([BitConverter]::ToUInt16($bytes, ($pe+22)) -band 0x2000)) { throw 'Expected a Windows x64 DLL' }
           $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-          foreach ($label in @('HdrHighlightRecovery', 'HDR highlight recovery', '2.1.0+82db951')) {
+          foreach ($label in @('HdrHighlightRecovery', 'HDR highlight recovery', 'UseDlssDepth', 'Use DLSS depth', 'DLSSNR.Depth', 'NR DLSS depth', '2.1.0+82db951')) {
             if (!$ascii.Contains($label)) { throw "Missing $label" }
           }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -100,4 +106,4 @@ jobs:
             if ($exports -notmatch "\b$entry\b") { throw "Missing export $entry" }
           }
           $addonHash = (Get-FileHash $path -Algorithm SHA256).Hash
-          Write-Output "::notice title=GITC verified::x64, ReShade exports, HDR option and ZIP hash verified. Add-on SHA256 $addonHash"
+          Write-Output "::notice title=GITC verified::x64, ReShade exports, HDR and depth toggles, NR depth key and ZIP hash verified. Add-on SHA256 $addonHash"

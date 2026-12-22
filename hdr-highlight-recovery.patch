@@ -31,8 +31,99 @@ index ce8f3c9..7b44f6b 100644
    const float3 stored =
        (IsSdr(encoding) ? SrgbEncode(GamutClip(rebuilt)) : FromSceneLinear(encoding, primaries, rebuilt, scale));
    return (all(isfinite(stored)) ? stored : value);
+diff --git a/shaders/motion_cs.hlsl b/shaders/motion_cs.hlsl
+index 265e08b..2094252 100644
+--- a/shaders/motion_cs.hlsl
++++ b/shaders/motion_cs.hlsl
+@@ -15,11 +15,21 @@ cbuffer MotionConstants : register(b0) {
+   uint flip_y;         // 1.1.6: 1 when the source is upside down against the destination (DLSS's vectors at Present in some engines, Unity's for one)
+   float offset_x;      // jitter compensation in destination pixels, after MV scale and before flipping
+   float offset_y;
++#if defined(__spirv__)
+   uint reserved3;
+   uint reserved4;
+   uint reserved5;
++#else
++  uint copy_depth;
++  uint depth_x;
++  uint depth_y;
++#endif
+ };
+ 
++#if !defined(__spirv__)
++Texture2D<float> depth_source : register(t0);
++RWTexture2D<float> depth_target : register(u0);
++#endif
+ Texture2D<float4> motion_source : register(t1);
+ UPLIFT_IMAGE_FORMAT("rg16f") RWTexture2D<float2> motion_target : register(u1);
+ 
+@@ -44,6 +54,12 @@ void main(uint3 id : SV_DispatchThreadID) {
+   if (flip_y != 0u) {
+     read.y = region.y - 1u - read.y;  // the source's rows run the other way
+   }
++#if !defined(__spirv__)
++  // Keep the game's raw depth aligned with the motion sample, including the vertical flip.
++  if (copy_depth != 0u) {
++    depth_target[id.xy] = depth_source.Load(int3(uint2(depth_x, depth_y) + read, 0));
++  }
++#endif
+   float2 motion = motion_source.Load(int3(uint2(region_x, region_y) + read, 0)).xy * float2(scale_x, scale_y);
+   const float2 offset = float2(offset_x, offset_y);
+   if (any(offset != 0.f)) {
+diff --git a/src/addon/device_context.cpp b/src/addon/device_context.cpp
+index 85d1071..8e2726b 100644
+--- a/src/addon/device_context.cpp
++++ b/src/addon/device_context.cpp
+@@ -96,6 +96,7 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
+     status_.Clear();
+     return TriggerPoint::NONE;
+   }
++  if (settings_.use_dlss_depth && !settings.use_dlss_depth) present_source_->Pipeline().ReleaseDepthCopies();
+   settings_ = settings;
+   facts_ = facts;
+   if (!settings.session.enabled) {
+@@ -272,6 +273,7 @@ sources::PresentResult DeviceContext::Run(FrameHost* host, D3D12_RESOURCE_STATES
+   frame_target_.dlss_motion_scale_y = (motion_is_dlss ? dlss_scale_y : 1.f);
+   frame_target_.dlss_motion_raw = (motion_is_dlss && dlss_stages_);  // the motion copy filters them, as every other Present source
+   frame_target_.dlss_motion_flip = (frame_target_.dlss_motion_raw && facts_.dlss_motion_upside_down);  // 1.1.6 (Vulkan's copies are flipped by theirs)
++  frame_target_.use_dlss_depth = !bridged_ && settings_.use_dlss_depth;
+   const sources::PresentResult result = present_source_->Record(host->NativeList(), frame_target_, controls_, present_reset_owed_, present_layout_,
+                                                                 {.slice = slices_[group], .set = group});
+   host->TargetBarrier(D3D12_RESOURCE_STATE_COPY_SOURCE, entry_state);
+@@ -360,6 +362,7 @@ bool DeviceContext::NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chr
+ void DeviceContext::NoteDlssFeature(uint64_t serial) {
+   if (serial == dlss_feature_serial_) return;
+   if (dlss_feature_serial_ != 0u) {
++    if (settings_.use_dlss_depth) present_source_->Pipeline().ReleaseDepthCopies();
+     pre_sr_->OweReset();
+     after_dlss_->OweReset();
+     present_reset_owed_ = true;
+@@ -386,12 +389,14 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
+       return {.reason = nr::SkipReason::NOT_AFTER_DLSS};
+     }
+     const sources::PipelineResult copied = sources::RecordOnGameList(host, *timeline_, settings_.restore, [&] {
++      const auto depth = !bridged_ && settings_.use_dlss_depth ? sources::ResolveDlssDepth(frame) : nr::BoundResource{};
+       return sources::PipelineResult{
+           .recorded = present_source_->Pipeline().RecordMotionCopy(list, {.resource = frame.motion_vectors, .rect = frame.motion_region},
+                                                                    frame.mv_scale_x * settings_.motion_scale_x,
+                                                                    frame.mv_scale_y * settings_.motion_scale_y, facts_.dlss_motion_upside_down,
+                                                                    jitter.x * static_cast<float>(frame.motion_region.width) * settings_.motion_scale_x,
+-                                                                   jitter.y * static_cast<float>(frame.motion_region.height) * settings_.motion_scale_y),
++                                                                   jitter.y * static_cast<float>(frame.motion_region.height) * settings_.motion_scale_y,
++                                                                   depth, settings_.depth_inverted.value_or(frame.snapshot.DepthInverted())),
+       };
+     });
+     if (copied.recorded) {
+@@ -619,6 +624,7 @@ sources::AfterDlssConfig DeviceContext::DlssConfig(const sources::WorkLayout& la
+       .motion_scale_x = settings_.motion_scale_x,
+       .motion_scale_y = settings_.motion_scale_y,
+       .depth_inverted = settings_.depth_inverted,
++      .use_dlss_depth = !bridged_ && settings_.use_dlss_depth,
+       .chained_history = settings_.chained_history,
+       .restore = settings_.restore,
+       .controls = controls_,
 diff --git a/src/addon/frame_config.cpp b/src/addon/frame_config.cpp
-index 37d8847..a3a6e83 100644
+index 37d8847..91fb0ba 100644
 --- a/src/addon/frame_config.cpp
 +++ b/src/addon/frame_config.cpp
 @@ -24,6 +24,7 @@ sources::LookConfig LookConfigFrom(const ui::Settings& settings,
@@ -43,8 +134,54 @@ index 37d8847..a3a6e83 100644
        },
        .later_controls = later_controls,
        .mask = (settings.mask == ui::MaskMode::AUTO),
+@@ -68,6 +69,7 @@ FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs, ui::Controls
+       .depth_inverted = (settings.depth_direction == ui::DepthDirection::GAME
+                              ? std::optional<bool>()
+                              : std::optional<bool>(settings.depth_direction == ui::DepthDirection::INVERTED)),
++      .use_dlss_depth = settings.use_dlss_depth,
+       .chained_history = settings.chained_history,
+       .restore = (settings.state_restore == ui::StateRestore::MINIMAL ? state::RestoreMode::MINIMAL
+                                                                       : state::RestoreMode::FULL),
+diff --git a/src/addon/frame_config.hpp b/src/addon/frame_config.hpp
+index f5fc035..c13c31b 100644
+--- a/src/addon/frame_config.hpp
++++ b/src/addon/frame_config.hpp
+@@ -68,6 +68,7 @@ struct FrameSettings {
+   float motion_scale_x = 1.f;           // MotionScaleX/Y
+   float motion_scale_y = 1.f;
+   std::optional<bool> depth_inverted;                        // DepthDirection; nullopt = Game
++  bool use_dlss_depth = false;
+   bool chained_history = true;                               // ChainedHistory
+   state::RestoreMode restore = state::RestoreMode::FULL;     // StateRestore
+   ui::ResolutionMode resolution = ui::ResolutionMode::FULL;
+diff --git a/src/color/color_pipeline.cpp b/src/color/color_pipeline.cpp
+index 8d36b9e..c850651 100644
+--- a/src/color/color_pipeline.cpp
++++ b/src/color/color_pipeline.cpp
+@@ -331,14 +331,18 @@ bool ColorPipeline::RecordChange(ID3D12GraphicsCommandList* list, uint32_t slot,
+ bool ColorPipeline::RecordMotion(ID3D12GraphicsCommandList* list, uint32_t slot, const MotionPass& pass) {
+   if (!SlotInRange(slot, "RecordMotion")) return false;
+   const uint32_t base = slot * DESCRIPTORS_PER_SLOT + MOTION_TABLE;
+-  WriteTable(base, {{}, {pass.source, pass.source_view_format}, ExposureView(nullptr)}, {{}, {pass.target, DXGI_FORMAT_R16G16_FLOAT}});
++  const bool copy_depth = pass.depth_source != nullptr && pass.depth_target != nullptr &&
++                          pass.depth_region.width == pass.region.width && pass.depth_region.height == pass.region.height;
++  const View depth = copy_depth ? View{pass.depth_source, pass.depth_view_format} : View{nullptr, DXGI_FORMAT_R32_FLOAT};
++  WriteTable(base, {depth, {pass.source, pass.source_view_format}, ExposureView(nullptr)},
++             {{copy_depth ? pass.depth_target : nullptr, DXGI_FORMAT_R32_FLOAT}, {pass.target, DXGI_FORMAT_R16G16_FLOAT}});
+   const shader::MotionConstants constants = {
+       .region_x = pass.region.x, .region_y = pass.region.y, .region_width = pass.region.width,
+       .region_height = pass.region.height, .image_width = pass.image.width, .image_height = pass.image.height,
+       .canvas_width = pass.canvas.width, .canvas_height = pass.canvas.height, .scale_x = pass.scale_x,
+       .scale_y = pass.scale_y, .flip_y = (pass.flip_y ? 1u : 0u), .offset_x = pass.offset_x,
+-      .offset_y = pass.offset_y, .reserved3 = 0u, .reserved4 = 0u,
+-      .reserved5 = 0u,
++      .offset_y = pass.offset_y, .copy_depth = (copy_depth ? 1u : 0u),
++      .depth_x = pass.depth_region.x, .depth_y = pass.depth_region.y,
+   };
+   DispatchCompute(list, motion_pipeline_.Get(), shader::Bytes(constants), base, pass.canvas.width, pass.canvas.height);
+   return true;
 diff --git a/src/color/color_pipeline.hpp b/src/color/color_pipeline.hpp
-index 03238c6..8d69037 100644
+index 03238c6..8b07624 100644
 --- a/src/color/color_pipeline.hpp
 +++ b/src/color/color_pipeline.hpp
 @@ -23,6 +23,7 @@ inline constexpr uint32_t PRIMARIES_MASK = 3u;    // bits 0-1: the SourcePrimari
@@ -55,6 +192,18 @@ index 03238c6..8d69037 100644
  }  // namespace shader_options
  
  struct EncodePass {
+@@ -112,6 +113,11 @@ struct MotionPass {
+   float offset_x = 0.f;  // added in destination pixels, before any vertical flip
+   float offset_y = 0.f;
+   bool flip_y = false;               // `source` is upside down against `target` (motion_cs.hlsl)
++  // Optional DLSS depth for Present. The regions have the same extent, but may start at different texels.
++  ID3D12Resource* depth_source = nullptr;  // NON_PIXEL_SHADER_RESOURCE
++  DXGI_FORMAT depth_view_format = DXGI_FORMAT_R32_FLOAT;
++  nr::Rect depth_region = {};
++  ID3D12Resource* depth_target = nullptr;  // R32_FLOAT, UNORDERED_ACCESS, same size as target
+ };
+ 
+ // The exposure meter and governor, one thread group, before the encode.
 diff --git a/src/color/reference.cpp b/src/color/reference.cpp
 index 73755da..9e5e0ba 100644
 --- a/src/color/reference.cpp
@@ -95,6 +244,270 @@ index 0f094ac..a0385c1 100644
  };
  // One output pixel from its stored `value` and the final change; a zero change returns `value` exactly, and so
  // does a non-finite original or result.
+diff --git a/src/color/shader_constants.hpp b/src/color/shader_constants.hpp
+index bfdbc45..a2b9487 100644
+--- a/src/color/shader_constants.hpp
++++ b/src/color/shader_constants.hpp
+@@ -146,9 +146,9 @@ struct MotionConstants {
+   uint32_t flip_y{};  // Whether source and destination have opposite vertical orientation.
+   float offset_x{};  // Horizontal jitter compensation after scaling, before flipping.
+   float offset_y{};  // Vertical jitter compensation after scaling, before flipping.
+-  uint32_t reserved3{};
+-  uint32_t reserved4{};
+-  uint32_t reserved5{};
++  uint32_t copy_depth{};  // D3D12 only. Reserved on Vulkan.
++  uint32_t depth_x{};
++  uint32_t depth_y{};
+ };
+ static_assert(std::is_standard_layout_v<MotionConstants> && std::is_trivially_copyable_v<MotionConstants>);
+ static_assert(sizeof(MotionConstants) == MOTION_WORDS * WORD_BYTES);
+@@ -165,9 +165,9 @@ static_assert(offsetof(MotionConstants, scale_y) == 9u * WORD_BYTES);
+ static_assert(offsetof(MotionConstants, flip_y) == 10u * WORD_BYTES);
+ static_assert(offsetof(MotionConstants, offset_x) == 11u * WORD_BYTES);
+ static_assert(offsetof(MotionConstants, offset_y) == 12u * WORD_BYTES);
+-static_assert(offsetof(MotionConstants, reserved3) == 13u * WORD_BYTES);
+-static_assert(offsetof(MotionConstants, reserved4) == 14u * WORD_BYTES);
+-static_assert(offsetof(MotionConstants, reserved5) == 15u * WORD_BYTES);
++static_assert(offsetof(MotionConstants, copy_depth) == 13u * WORD_BYTES);
++static_assert(offsetof(MotionConstants, depth_x) == 14u * WORD_BYTES);
++static_assert(offsetof(MotionConstants, depth_y) == 15u * WORD_BYTES);
+ 
+ // meter_cs.hlsl: MeterConstants.
+ struct MeterConstants {
+diff --git a/src/color/vk_color_pipeline.cpp b/src/color/vk_color_pipeline.cpp
+index cb2bb1c..937a24e 100644
+--- a/src/color/vk_color_pipeline.cpp
++++ b/src/color/vk_color_pipeline.cpp
+@@ -520,8 +520,7 @@ bool VkColorPipeline::RecordMotion(VkCommandBuffer buffer, uint32_t slot, const
+       .region_height = pass.region.height, .image_width = pass.image.width, .image_height = pass.image.height,
+       .canvas_width = pass.canvas.width, .canvas_height = pass.canvas.height, .scale_x = pass.scale_x,
+       .scale_y = pass.scale_y, .flip_y = (pass.flip_y ? 1u : 0u), .offset_x = pass.offset_x,
+-      .offset_y = pass.offset_y, .reserved3 = 0u, .reserved4 = 0u,
+-      .reserved5 = 0u,
++      .offset_y = pass.offset_y,
+   };
+   Bindings bindings;
+   bindings.sampled[1] = pass.source;
+diff --git a/src/ngx_hooks/dlss_capture.cpp b/src/ngx_hooks/dlss_capture.cpp
+index 189800a..a492a3a 100644
+--- a/src/ngx_hooks/dlss_capture.cpp
++++ b/src/ngx_hooks/dlss_capture.cpp
+@@ -53,7 +53,13 @@ DlssFrame CaptureWith(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Han
+ }  // namespace
+ 
+ DlssFrame CaptureDlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle, const FeatureRecord& record) {
+-  return CaptureWith(parameters, handle, record, &ReadResource);
++  DlssFrame frame = CaptureWith(parameters, handle, record, &ReadResource);
++  if (record.api == NgxApi::D3D12 && frame.depth != nullptr) {
++    frame.depth_region = {ReadUint(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X).value_or(0u),
++                          ReadUint(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y).value_or(0u),
++                          frame.render.width, frame.render.height};
++  }
++  return frame;
+ }
+ 
+ DlssFrame CaptureD3D11DlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle, const FeatureRecord& record) {
+diff --git a/src/ngx_hooks/dlss_capture.hpp b/src/ngx_hooks/dlss_capture.hpp
+index 456b618..0640460 100644
+--- a/src/ngx_hooks/dlss_capture.hpp
++++ b/src/ngx_hooks/dlss_capture.hpp
+@@ -32,6 +32,7 @@ struct DlssFrame {
+   nr::Size render;         // DLSS.Render.Subrect.Dimensions, else the create-time render size
+   nr::Rect color_region;   // the Input.Color subrect base, render-sized
+   nr::Rect motion_region;  // the Input.MV subrect base; render-sized for low-resolution MVs, else output-sized
++  nr::Rect depth_region;   // D3D12 Input.Depth subrect, always render-sized, independent of the MV region
+   nr::Rect output_region;  // the Output subrect base, sized by the create-time output size (empty when unknown)
+ };
+ 
+diff --git a/src/nr/feature.cpp b/src/nr/feature.cpp
+index f4cb56e..fbf4c36 100644
+--- a/src/nr/feature.cpp
++++ b/src/nr/feature.cpp
+@@ -89,7 +89,11 @@ NVSDK_NGX_Result Feature::Evaluate(ID3D12GraphicsCommandList* list, const Evalua
+   parameters_->Set(keys::ENABLED, inputs.bypass ? 0 : 1);
+   parameters_->Set(keys::UI_CORRECTION, inputs.ui_correction ? 1 : 0);
+   parameters_->Set(keys::DEPTH_INVERTED, inputs.depth_inverted);
++  if (inputs.depth.resource != nullptr) SetResource(parameters_, keys::DEPTH, inputs.depth);
+   const NVSDK_NGX_Result result = snippet_.EvaluateFeature(list, handle_, parameters_);
++  // NGX reuses this parameter block. Drop the borrowed depth and its subrect after recording,
++  // including on failure, so a later evaluation without a guide cannot inherit this frame's.
++  if (inputs.depth.resource != nullptr) SetResource(parameters_, keys::DEPTH, {});
+   if (NVSDK_NGX_SUCCEED(result)) {
+     has_evaluation_ = true;
+     const bool enabled = !inputs.bypass && controls.intensity > 0.f;
+diff --git a/src/nr/feature.hpp b/src/nr/feature.hpp
+index fa1020d..4120f65 100644
+--- a/src/nr/feature.hpp
++++ b/src/nr/feature.hpp
+@@ -27,6 +27,7 @@ struct EvaluateInputs {
+   bool bypass = false;  // DLSSNR.Enabled = 0: plain copy, history reset, VRAM kept
+   bool ui_correction = false;
+   int32_t depth_inverted = 0;
++  BoundResource depth;  // optional. Caller keeps the texture alive through GPU completion.
+ };
+ 
+ class FeatureInterface {
+diff --git a/src/nr/keys.hpp b/src/nr/keys.hpp
+index 183f9fd..d604dee 100644
+--- a/src/nr/keys.hpp
++++ b/src/nr/keys.hpp
+@@ -25,6 +25,7 @@ inline constexpr char PERF_QUALITY_VALUE[] = "PerfQualityValue";
+ inline constexpr Resource COLOR = {"DLSSNR.Color", {"DLSSNR.ColorSubrectBaseX", "DLSSNR.ColorSubrectBaseY", "DLSSNR.ColorSubrectWidth", "DLSSNR.ColorSubrectHeight"}};
+ inline constexpr Resource OUTPUT = {"DLSSNR.Output", {"DLSSNR.OutputSubrectBaseX", "DLSSNR.OutputSubrectBaseY", "DLSSNR.OutputSubrectWidth", "DLSSNR.OutputSubrectHeight"}};
+ inline constexpr Resource MVEC = {"DLSSNR.MVec", {"DLSSNR.MVecSubrectBaseX", "DLSSNR.MVecSubrectBaseY", "DLSSNR.MVecSubrectWidth", "DLSSNR.MVecSubrectHeight"}};
++inline constexpr Resource DEPTH = {"DLSSNR.Depth", {"DLSSNR.DepthSubrectBaseX", "DLSSNR.DepthSubrectBaseY", "DLSSNR.DepthSubrectWidth", "DLSSNR.DepthSubrectHeight"}};
+ inline constexpr Resource CONTROL_MASK = {"DLSSNR.ControlMask", {"DLSSNR.ControlMaskSubrectBaseX", "DLSSNR.ControlMaskSubrectBaseY", "DLSSNR.ControlMaskSubrectWidth", "DLSSNR.ControlMaskSubrectHeight"}};
+ inline constexpr Resource BACKBUFFER = {"DLSSNR.Backbuffer", {"DLSSNR.BackbufferSubrectBaseX", "DLSSNR.BackbufferSubrectBaseY", "DLSSNR.BackbufferSubrectWidth", "DLSSNR.BackbufferSubrectHeight"}};
+ inline constexpr Resource UI = {"DLSSNR.UI", {"DLSSNR.UISubrectBaseX", "DLSSNR.UISubrectBaseY", "DLSSNR.UISubrectWidth", "DLSSNR.UISubrectHeight"}};
+diff --git a/src/nr/session.cpp b/src/nr/session.cpp
+index 5972229..bfac479 100644
+--- a/src/nr/session.cpp
++++ b/src/nr/session.cpp
+@@ -162,6 +162,7 @@ void Session::SetChain(std::span<const StageSlice> groups) {
+   group_count_ = chosen_count;
+   for (uint8_t stage = 0u; stage < SESSION_STAGES; ++stage) {
+     if (!uses_stage(std::span(groups_).first(group_count_), stage)) {
++      depth_states_[stage] = DepthState::OFF;
+       RetireFaceFeature(&stages_[stage]);  // a stage that left the chain: its twin goes alone, at its last use, as when Keep faces is turned off there
+     }
+   }
+@@ -213,6 +214,7 @@ void Session::RetryNow() {
+ 
+ void Session::BeginLoading() {
+   suspended_ = false;
++  depth_states_.fill(DepthState::OFF);
+   message_.clear();
+   passes_limit_ = MAX_PASSES;
+   for (StageState& stage : stages_) {
+@@ -741,6 +743,11 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
+     stage.evaluated_end = slice.first;
+     return {nullptr, 0u, SkipReason::BUDGET};
+   }
++  BoundResource depth = inputs.depth_requested ? inputs.depth : BoundResource{};
++  if (depth.resource != nullptr && depth.rect.width == 0u && depth.rect.height == 0u) {
++    const D3D12_RESOURCE_DESC desc = depth.resource->GetDesc();
++    depth.rect = {.width = static_cast<uint32_t>(desc.Width), .height = desc.Height};
++  }
+   for (uint32_t index = slice.first; index < run_end; ++index) {
+     auto& feature = features_[index];
+     // Chained history off is a diagnostic: every pass after the first starts fresh each frame.
+@@ -763,6 +770,7 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
+         .bypass = false,
+         .ui_correction = inputs.ui_correction,
+         .depth_inverted = inputs.depth_inverted,
++        .depth = depth,
+     };
+     host_.Transition(list, output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+     NVSDK_NGX_Result result = feature->Evaluate(list, evaluate_inputs, pass_controls);
+@@ -803,6 +811,19 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
+     }
+     std::swap(color, output);
+   }
++  // Report the first successful submission and transitions, once per stage even with multiple passes or Keep faces.
++  const DepthState state = depth.resource != nullptr ? DepthState::BOUND
++                                                    : (inputs.depth_requested ? DepthState::UNAVAILABLE : DepthState::OFF);
++  if (depth_states_[slice.stage] != state) {
++    constexpr std::array<std::string_view, SESSION_STAGES> names = {"Before upscaling", "After DLSS", "Present"};
++    if (state == DepthState::BOUND) {
++      Logf(LogLevel::INFO, "NR DLSS depth ({}): bound {}x{} at ({}, {}), inverted {}", names[slice.stage],
++           depth.rect.width, depth.rect.height, depth.rect.x, depth.rect.y, inputs.depth_inverted);
++    } else {
++      Logf(LogLevel::INFO, "NR DLSS depth ({}): {}", names[slice.stage], state == DepthState::OFF ? "off" : "unavailable");
++    }
++    depth_states_[slice.stage] = state;
++  }
+   consecutive_failures_ = 0u;
+   stage.reset_pending = false;
+   stage.evaluated_end = run_end;
+diff --git a/src/nr/session.hpp b/src/nr/session.hpp
+index 2049a08..3095481 100644
+--- a/src/nr/session.hpp
++++ b/src/nr/session.hpp
+@@ -82,6 +82,8 @@ struct FrameInputs {
+   bool ui_correction = false;
+   bool reset_hint = false;
+   int32_t depth_inverted = 0;
++  BoundResource depth;           // optional game depth, D3D12 only, NON_PIXEL_SHADER_RESOURCE
++  bool depth_requested = false;  // distinguish a missing guide from the normal depth-free path
+   bool chained_history = true;  // off: every pass after the first resets its history each frame
+   // Pass n ≥ 2's own controls at [n - 2]; nullopt, or a pass past the end, follows `controls`.
+   std::span<const std::optional<Controls>> later_passes;
+@@ -257,6 +259,9 @@ class Session {
+   // Split chain: indexed by pass, global; a pass whose stage has not run yet leaves a hole. Each live feature's capacity is its stage's size.
+   std::array<std::unique_ptr<FeatureInterface>, MAX_PASSES> features_;
+   std::array<StageState, SESSION_STAGES> stages_;
++  // Depth diagnostics stay with the actual placement when a feature moves to another stage.
++  enum class DepthState : uint8_t { OFF, UNAVAILABLE, BOUND };
++  std::array<DepthState, SESSION_STAGES> depth_states_ = {};
+   std::array<StageSlice, SESSION_STAGES> groups_ = {StageSlice{}};  // SetChain's, in chain order
+   uint32_t group_count_ = 1u;
+   std::array<uint8_t, MAX_PASSES> pass_stages_ = {};       // each pass's stage in the latest SetChain
+diff --git a/src/sources/after_dlss_source.cpp b/src/sources/after_dlss_source.cpp
+index da20c4f..ae9673c 100644
+--- a/src/sources/after_dlss_source.cpp
++++ b/src/sources/after_dlss_source.cpp
+@@ -18,6 +18,26 @@ nr::Rect ResolveOutputRegion(const ngx_hooks::DlssFrame& frame) {
+   return {.x = 0u, .y = 0u, .width = static_cast<uint32_t>(output.Width), .height = output.Height};
+ }
+ 
++nr::BoundResource ResolveDlssDepth(const ngx_hooks::DlssFrame& frame) {
++  // D3D11 and Vulkan carry opaque pointers with no D3D12 depth region. Reject those before GetDesc.
++  const nr::Rect rect = frame.depth_region;
++  if (frame.depth == nullptr || rect.width <= 1u || rect.height <= 1u ||
++      frame.depth == frame.output || frame.depth == frame.color || frame.depth == frame.motion_vectors) return {};
++  const D3D12_RESOURCE_DESC desc = frame.depth->GetDesc();
++  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1u || desc.SampleDesc.Count != 1u ||
++      (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
++      uint64_t{rect.x} + rect.width > desc.Width || uint64_t{rect.y} + rect.height > desc.Height) return {};
++  // Single-plane, shader-readable depth. Packed depth/stencil needs separate handling.
++  switch (desc.Format) {
++    case DXGI_FORMAT_R32_TYPELESS:
++    case DXGI_FORMAT_R32_FLOAT:
++    case DXGI_FORMAT_R16_TYPELESS:
++    case DXGI_FORMAT_R16_UNORM:
++    case DXGI_FORMAT_R16_FLOAT: return {.resource = frame.depth, .rect = rect};
++    default: return {};
++  }
++}
++
+ GameFrame ReadGameFrame(const ngx_hooks::DlssFrame& frame, ID3D12Resource* resource, nr::Rect region, bool reset_hint,
+                         const AfterDlssConfig& config) {
+   const color::Encoding encoding = AfterDlssSource::ResolveEncoding(config.encoding, frame.snapshot.IsHdr());
+@@ -61,7 +81,11 @@ PipelineResult AfterDlssSource::Run(DlssFrameHost& host, const ngx_hooks::DlssFr
+   if (!pipeline_.SupportsUavTarget(frame.output->GetDesc().Format)) return {.reason = nr::SkipReason::UNSUPPORTED_FORMAT};
+   // Exact pass-through: nothing is recorded, so the Output stays bit-identical.
+   if (config.controls.intensity <= 0.f) return {.reason = nr::SkipReason::INTENSITY_ZERO};
+-  const GameFrame game = ReadGameFrame(frame, frame.output, region, (reset_hint || reset_was_owed), config);
++  GameFrame game = ReadGameFrame(frame, frame.output, region, (reset_hint || reset_was_owed), config);
++  if (config.use_dlss_depth) {
++    game.inputs.depth_requested = true;
++    game.inputs.depth = ResolveDlssDepth(frame);
++  }
+   const PipelineResult result = RecordOnGameList(host, timeline_, config.restore, [&] {
+     return pipeline_.RecordUav(list, game.target, game.inputs, config.controls, config.layout, config.part);
+   });
+diff --git a/src/sources/after_dlss_source.hpp b/src/sources/after_dlss_source.hpp
+index 3344469..7dfb1af 100644
+--- a/src/sources/after_dlss_source.hpp
++++ b/src/sources/after_dlss_source.hpp
+@@ -39,6 +39,7 @@ struct AfterDlssConfig {
+   float motion_scale_x = 1.f;                             // MotionScaleX/Y, times DLSS's MV.Scale
+   float motion_scale_y = 1.f;
+   std::optional<bool> depth_inverted;                     // DepthDirection; nullopt = Game (DLSS's create flag)
++  bool use_dlss_depth = false;                           // native D3D12 After DLSS only
+   bool chained_history = true;                            // ChainedHistory
+   state::RestoreMode restore = state::RestoreMode::FULL;  // StateRestore
+   nr::Controls controls;
+@@ -50,6 +51,9 @@ struct AfterDlssConfig {
+ // when the create-time output size is unknown.
+ [[nodiscard]] nr::Rect ResolveOutputRegion(const ngx_hooks::DlssFrame& frame);
+ 
++// A borrowed D3D12 depth input valid only during this DLSS evaluate. Present must copy it on the game's list.
++[[nodiscard]] nr::BoundResource ResolveDlssDepth(const ngx_hooks::DlssFrame& frame);
++
+ // What both DLSS placements take from one evaluate: the target with the game's exposure
+ // and the resolved encoding, and NR's inputs with the game's motion vectors in place.
+ struct GameFrame {
 diff --git a/src/sources/look_plan.hpp b/src/sources/look_plan.hpp
 index 992df8b..b71c4ce 100644
 --- a/src/sources/look_plan.hpp
@@ -107,6 +520,164 @@ index 992df8b..b71c4ce 100644
    friend bool operator==(const ColorFixes&, const ColorFixes&) = default;
  };
  
+diff --git a/src/sources/nr_pipeline.cpp b/src/sources/nr_pipeline.cpp
+index 45c5ca6..12ba347 100644
+--- a/src/sources/nr_pipeline.cpp
++++ b/src/sources/nr_pipeline.cpp
+@@ -20,6 +20,7 @@ constexpr D3D12_RESOURCE_STATES PIXEL_AND_COMPUTE_READ =
+ constexpr D3D12_RESOURCE_STATES COMPUTE_READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+ constexpr uint32_t MODEL_BYTES_PER_PIXEL = 8u;   // RGBA16F
+ constexpr uint32_t MOTION_BYTES_PER_PIXEL = 4u;  // RG16F
++constexpr uint32_t DEPTH_BYTES_PER_PIXEL = 4u;   // R32F
+ constexpr uint64_t METER_STATE_BYTES = 32u;  // the meter's 2x1 RGBA32F state texture (the second texel is Auto's check)
+ constexpr nr::Size STATE_SIZE = {2u, 1u};
+ // The look's scene-cut state: one RGBA32F texel.
+@@ -78,10 +79,13 @@ bool NrPipeline::Initialize(std::string* error) {
+ }
+ 
+ uint64_t NrPipeline::HeldBytes() const {
+-  const uint64_t copies =
++  uint64_t copies =
+       (motion_copies_.textures[0]
+            ? static_cast<uint64_t>(motion_copies_.slots) * motion_copies_.size.Pixels() * MOTION_BYTES_PER_PIXEL
+            : 0u);
++  for (const auto& depth : motion_copies_.depths) {
++    if (depth.texture) copies += motion_copies_.size.Pixels() * DEPTH_BYTES_PER_PIXEL;
++  }
+   const uint64_t launchpad = (launchpad_motion_.texture ? launchpad_motion_.size.Pixels() * MOTION_BYTES_PER_PIXEL : 0u);
+   const uint64_t ring = (dlss_present_motion_.texture ? dlss_present_motion_.size.Pixels() * MOTION_BYTES_PER_PIXEL : 0u);
+   // Split chain: every stage set's surfaces count.
+@@ -140,7 +144,18 @@ bool NrPipeline::MakeMotionCopies(size_t first, size_t end, nr::Size size) {
+   return made;
+ }
+ 
++void NrPipeline::ReleaseDepthCopies() {
++  for (size_t index = 0u; index < motion_copies_.depths.size(); ++index) {
++    auto& depth = motion_copies_.depths[index];
++    if (depth.texture && !timeline_.IsComplete(motion_copies_.last_use[index])) {
++      timeline_.ReleaseAfter(motion_copies_.last_use[index], [retired = depth.texture] {});
++    }
++    depth = {};
++  }
++}
++
+ void NrPipeline::RetireMotionCopies() {
++  ReleaseDepthCopies();
+   for (size_t index = 0u; index < motion_copies_.textures.size(); ++index) {
+     if (motion_copies_.textures[index] && !timeline_.IsComplete(motion_copies_.last_use[index])) {
+       timeline_.ReleaseAfter(motion_copies_.last_use[index], [retired = motion_copies_.textures[index]] {});
+@@ -746,7 +761,8 @@ PipelineResult NrPipeline::RecordPresent(ID3D12GraphicsCommandList* list, const
+   ID3D12Resource* const source_copy = set_->intermediates.source_copy.Get();
+   // The copy of the game's motion vectors made for this very frame, when
+   // there is one, from the slot the frame it was made for selects (PresentMotionSlotOf).
+-  nr::FrameInputs inputs = {.ui_correction = config_.present_ui_correction, .reset_hint = reset_hint};
++  nr::FrameInputs inputs = {.ui_correction = config_.present_ui_correction, .reset_hint = reset_hint,
++                            .depth_requested = target.use_dlss_depth};
+   MotionSource motion_source = MotionSource::NONE;
+   std::array<uint64_t, MOTION_COPY_SLOTS> copy_frames = {};
+   for (size_t index = 0u; index < MOTION_COPY_SLOTS; ++index) {
+@@ -757,6 +773,12 @@ PipelineResult NrPipeline::RecordPresent(ID3D12GraphicsCommandList* list, const
+     // This frame's copy, else the newest at most PRESENT_MOTION_MAX_AGE frames older: still DLSS's vectors, so no provider switch.
+     const size_t copy = *pick.slot;
+     inputs.motion = {.resource = motion_copies_.textures[copy].Get()};  // full subrect, scale (1, 1)
++    // Motion tolerates an older copy. Depth must belong to this exact frame.
++    const auto& depth = motion_copies_.depths[copy];
++    if (target.use_dlss_depth && pick.age == 0u && depth.valid) {
++      inputs.depth = {.resource = depth.texture.Get(), .rect = {.width = motion_copies_.size.width, .height = motion_copies_.size.height}};
++      inputs.depth_inverted = depth.inverted ? 1 : 0;
++    }
+     motion_copies_.last_use[copy] = slot_marks_[slot];
+     motion_source = MotionSource::PRESENT_COPY;
+   } else if (target.dlss_motion.resource != nullptr && target.dlss_motion_raw) {
+@@ -1135,7 +1157,8 @@ PipelineResult NrPipeline::RecordPreSr(ID3D12GraphicsCommandList* list, const Ua
+           .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
+ }
+ 
+-bool NrPipeline::RecordMotionCopy(ID3D12GraphicsCommandList* list, const nr::BoundResource& motion, float scale_x, float scale_y, bool flip_y, float offset_x, float offset_y) {
++bool NrPipeline::RecordMotionCopy(ID3D12GraphicsCommandList* list, const nr::BoundResource& motion, float scale_x, float scale_y, bool flip_y,
++                                  float offset_x, float offset_y, const nr::BoundResource& depth, bool depth_inverted) {
+   PresentMotionCounters& counters = present_motion_counters_;
+   ++counters.evaluates;
+   counters.offset_x = offset_x;
+@@ -1189,6 +1212,26 @@ bool NrPipeline::RecordMotionCopy(ID3D12GraphicsCommandList* list, const nr::Bou
+   }
+   CommitSlot(slot);
+   ID3D12Resource* const target = motion_copies_.textures[index].Get();
++  // Capture the guide while DLSS's texture is still readable, in the existing motion dispatch.
++  // Each write invalidates any depth left by the previous frame in this slot.
++  auto& paired = motion_copies_.depths[index];
++  paired.valid = false;
++  DXGI_FORMAT depth_format = DXGI_FORMAT_R32_FLOAT;
++  if (depth.resource != nullptr && depth.rect.width == size.width && depth.rect.height == size.height && !paired.allocation_failed) {
++    depth_format = depth.resource->GetDesc().Format;
++    if (depth_format == DXGI_FORMAT_R32_TYPELESS) depth_format = DXGI_FORMAT_R32_FLOAT;
++    if (depth_format == DXGI_FORMAT_R16_TYPELESS) depth_format = DXGI_FORMAT_R16_UNORM;
++    if (!paired.texture) {
++      paired.texture = CreateTexture(size, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, COMPUTE_READ,
++                                     L"Uplift DLSS depth copy");
++      paired.allocation_failed = !paired.texture;
++    }
++    if (paired.texture) {
++      paired.valid = true;
++      paired.inverted = depth_inverted;
++      Transition(list, paired.texture.Get(), COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    }
++  }
+   Transition(list, target, COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+   color_.RecordMotion(list, slot,
+                       {
+@@ -1203,7 +1246,12 @@ bool NrPipeline::RecordMotionCopy(ID3D12GraphicsCommandList* list, const nr::Bou
+                           .offset_x = offset_x,
+                           .offset_y = offset_y,
+                           .flip_y = flip_y,
++                          .depth_source = paired.valid ? depth.resource : nullptr,
++                          .depth_view_format = depth_format,
++                          .depth_region = depth.rect,
++                          .depth_target = paired.valid ? paired.texture.Get() : nullptr,
+                       });
++  if (paired.valid) Transition(list, paired.texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPUTE_READ);
+   Transition(list, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPUTE_READ);
+   ++counters.copies;
+   motion_copies_.frames[index] = frame;
+diff --git a/src/sources/nr_pipeline.hpp b/src/sources/nr_pipeline.hpp
+index ffb7383..35bc6d6 100644
+--- a/src/sources/nr_pipeline.hpp
++++ b/src/sources/nr_pipeline.hpp
+@@ -43,6 +43,7 @@ struct PresentTarget {
+   nr::BoundResource launchpad_motion;  // this frame's UPLIFT_MV (back-buffer pixels), or none; converted before NR
+   float motion_scale_x = 1.f;          // MotionScaleX/Y for it
+   float motion_scale_y = 1.f;
++  bool use_dlss_depth = false;
+ };
+ 
+ // The After-DLSS target: the region of DLSS's Output that NR runs on. Also pre-SR's
+@@ -146,7 +147,9 @@ class NrPipeline final : private nr::PassResolver {
+   // frame. False when nothing was recorded.
+   // 1.1.6: `flip_y` when DLSS's images are upside down against the back buffer (ReShade's RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN).
+   bool RecordMotionCopy(ID3D12GraphicsCommandList* list, const nr::BoundResource& motion, float scale_x, float scale_y, bool flip_y = false,
+-                        float offset_x = 0.f, float offset_y = 0.f);
++                        float offset_x = 0.f, float offset_y = 0.f, const nr::BoundResource& depth = {}, bool depth_inverted = false);
++  // Optional depth shares the motion slot's lifetime, but may be switched off independently.
++  void ReleaseDepthCopies();
+   // Frees the intermediates now when the GPU has passed the newest recording that used them (a drain to OFF
+   // normally has); otherwise hands them to the timeline, which frees them once it does. Also the look set,
+   // the mask copy and the exposure state too.
+@@ -329,8 +332,15 @@ class NrPipeline final : private nr::PassResolver {
+   // because its slot is still read. A present without its own copy binds the newest at most PRESENT_MOTION_MAX_AGE frames older
+   // (present_motion_ring.hpp), so the motion source never switches for a missed copy.
+   static constexpr size_t MOTION_COPY_SLOTS = PRESENT_MOTION_SLOTS;  // room for the grown ring
++  struct DepthCopy {
++    Texture texture;  // R32_FLOAT, same size and last-use mark as the matching motion copy
++    bool valid = false;
++    bool inverted = false;
++    bool allocation_failed = false;
++  };
+   struct MotionCopies {
+     std::array<Texture, MOTION_COPY_SLOTS> textures;
++    std::array<DepthCopy, MOTION_COPY_SLOTS> depths;
+     std::array<uint64_t, MOTION_COPY_SLOTS> frames = {};    // the frame each copy was made for; 0 = none
+     size_t slots = PRESENT_MOTION_MIN_SLOTS;                 // the slots in use, starting at PRESENT_MOTION_MIN_SLOTS
+     std::array<nr::Mark, MOTION_COPY_SLOTS> last_use = {};  // the newest recording that wrote or read it
 diff --git a/src/sources/pipeline_rules.hpp b/src/sources/pipeline_rules.hpp
 index 93fb1e5..c5538b1 100644
 --- a/src/sources/pipeline_rules.hpp
@@ -120,7 +691,7 @@ index 93fb1e5..c5538b1 100644
  }
  
 diff --git a/src/ui/localization.cpp b/src/ui/localization.cpp
-index d5f49ee..d033d2f 100644
+index d5f49ee..8046d25 100644
 --- a/src/ui/localization.cpp
 +++ b/src/ui/localization.cpp
 @@ -143,6 +143,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
@@ -131,7 +702,15 @@ index d5f49ee..d033d2f 100644
      {"Bounded ratio", "有界比率"},
      {"Bright specks up to this size, such as glints, keep NR's normal result. Larger sizes can also unprotect tiny face details like catchlights. 0 turns it off.", "不超过此尺寸的亮点（如反光）会保留 NR 的常规处理结果。值越大，越可能不再保护眼睛高光等微小面部细节。0 表示关闭。"},
      {"Brightening", "提亮"},
-@@ -360,6 +361,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
+@@ -316,6 +317,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
+     {"Error", "错误"},
+     {"Every setting returns to its default, the hotkey included; Enable stays as it is.", "所有设置都将恢复默认值，包括快捷键；“启用”状态保持不变。"},
+     {"Experimental NR 310.9.16 mask mode, 0 to 3 (default 1). May show little change.", "NR 310.9.16 的实验性蒙版模式，范围为 0–3（默认值为 1）。画面变化可能不明显。"},
++    {"Experimental, native DX12 only. After DLSS passes the game's depth directly to NR. Present and Before Framegen require matching DLSS motion vectors. ReShade Generic Depth is unnecessary.", "实验性功能，仅限原生 DX12。“DLSS后”直接将游戏深度传给 NR。“后处理”和“帧生成前”需要匹配的 DLSS 运动矢量。无需启用 ReShade 的 Generic Depth。"},
+     {"Exposure", "曝光"},
+     {"Extends the face mask over nearby skin of the same colour, such as skin in shadow. Turn it off if skin-coloured clothes or hair turn magenta.", "将面部蒙版扩展到邻近的同色皮肤（例如阴影中的皮肤）。若肤色相近的衣物或头发变成洋红色，请关闭。"},
+     {"FAILED", "失败"},
+@@ -360,6 +362,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
      {"Grace (seconds)", "显存保留时间（秒）"},
      {"Greyed: {}", "已禁用：{}"},
      {"Greyed: {}\n{}", "已禁用：{}\n{}"},
@@ -139,11 +718,19 @@ index d5f49ee..d033d2f 100644
      {"HDR10 HLG output is not supported", "不支持 HDR10 HLG 输出"},
      {"HUD", "界面"},
      {"HUD-less image", "无 HUD 图像"},
+@@ -1051,6 +1054,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
+     {"Uplift's own command buffers need the effect queue's family, which Uplift did not see when the device was created", "Uplift 需要使用效果队列族，但创建设备时未能检测到该队列族"},
+     {"Uplift's vkCreateDevice hook could not be installed ({})", "无法安装 Uplift 的 vkCreateDevice 钩子（{}）"},
+     {"Upsampling", "升采样"},
++    {"Use DLSS depth", "使用 DLSS 深度"},
+     {"Use Direct3D 9Ex (faster; restart the game)", "使用 Direct3D 9Ex（速度更快；需重启游戏）"},
+     {"Use the uplift mask shader to mask NR output.", "使用 Uplift 蒙版着色器限制 NR 的输出范围。"},
+     {"UseD3D9Ex is on, but this ReShade never raised the create_device add-on event: it cannot switch the game to Direct3D 9Ex", "已启用 UseD3D9Ex，但当前 ReShade 从未触发 create_device 加载项事件，无法将游戏切换为 Direct3D 9Ex 设备"},
 diff --git a/src/ui/overlay.cpp b/src/ui/overlay.cpp
-index 1eda7dd..d2adbcb 100644
+index 1eda7dd..32582bb 100644
 --- a/src/ui/overlay.cpp
 +++ b/src/ui/overlay.cpp
-@@ -1137,7 +1137,7 @@ static bool DrawOverlayContent(const OverlayView& view, Settings* settings, Over
+@@ -1137,10 +1137,10 @@ static bool DrawOverlayContent(const OverlayView& view, Settings* settings, Over
      widgets::NextGap(style::BlockGap());
      widgets::PairedGroups("##guide_groups", [&] {
        widgets::GroupHeading("Colour conversion");
@@ -151,12 +738,24 @@ index 1eda7dd..d2adbcb 100644
 +      rows({"LinearUnitNits", "SourcePrimaries", "NeuralTransfer", "ChromaClamp", "NearBlackGuard", "HdrHighlightRecovery"});
      }, [&] {
        widgets::GroupHeading("Motion and game state");
-       rows({"MotionScaleX", "MotionScaleY", "ChainedHistory", "StateRestore"});
+-      rows({"MotionScaleX", "MotionScaleY", "ChainedHistory", "StateRestore"});
++      rows({"MotionScaleX", "MotionScaleY", "UseDlssDepth", "ChainedHistory", "StateRestore"});
+     }, style::WellSurface());
+   });
+ 
 diff --git a/src/ui/settings.hpp b/src/ui/settings.hpp
-index 5128cf1..0bc61c6 100644
+index 5128cf1..ba72112 100644
 --- a/src/ui/settings.hpp
 +++ b/src/ui/settings.hpp
-@@ -279,6 +279,7 @@ struct Settings {
+@@ -245,6 +245,7 @@ struct Settings {
+   float motion_scale_x = 1.f;  // multiplies DLSSNR.MVecScaleX; negative flips the axis
+   float motion_scale_y = 1.f;
+   DepthDirection depth_direction = DepthDirection::GAME;
++  bool use_dlss_depth = false;
+   bool chained_history = true;  // off resets passes 2+ every frame (a diagnostic)
+   StateRestore state_restore = StateRestore::FULL;
+   NgxHooksMode ngx_hooks = NgxHooksMode::AUTO;
+@@ -279,6 +280,7 @@ struct Settings {
    color::NeuralTransfer neural_transfer = color::NeuralTransfer::BOUNDED_RATIO;
    float chroma_clamp = 0.f;
    bool near_black_guard = false;
@@ -165,7 +764,7 @@ index 5128cf1..0bc61c6 100644
    bool dlss_placement_blocked = false;       // hidden: the device-removal latch
    uint32_t config_version = CONFIG_VERSION;  // hidden: the version the loaded file declared
 diff --git a/src/ui/settings_schema.cpp b/src/ui/settings_schema.cpp
-index ab90b69..267f7fd 100644
+index ab90b69..2a9b5fe 100644
 --- a/src/ui/settings_schema.cpp
 +++ b/src/ui/settings_schema.cpp
 @@ -997,6 +997,15 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
@@ -184,6 +783,23 @@ index ab90b69..267f7fd 100644
      {
          .key = "PedestalRemoval",
          .kind = SettingKind::CHOICE,
+@@ -1042,6 +1051,16 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
+         .get = [](const Settings& s) { return Index(s.depth_direction); },
+         .set = [](Settings& s, double v) { s.depth_direction = FromIndex<DepthDirection>(v); },
+     },
++    {
++        .key = "UseDlssDepth",
++        .kind = SettingKind::BOOL,
++        .section = SettingSection::FIXES_GUIDES,
++        .label = "Use DLSS depth",
++        .tooltip = "Experimental, native DX12 only. After DLSS passes the game's depth directly to NR. "
++                   "Present and Before Framegen require matching DLSS motion vectors. ReShade Generic Depth is unnecessary.",
++        .get = [](const Settings& s) { return Flag(s.use_dlss_depth); },
++        .set = [](Settings& s, double v) { s.use_dlss_depth = (v != 0.0); },
++    },
+     {
+         .key = "ChainedHistory",
+         .kind = SettingKind::BOOL,
 diff --git a/src/ui/status_text.cpp b/src/ui/status_text.cpp
 index f31b1ee..8f6a8f6 100644
 --- a/src/ui/status_text.cpp
