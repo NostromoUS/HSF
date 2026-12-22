@@ -1,0 +1,213 @@
+diff --git a/shaders/change_common.hlsli b/shaders/change_common.hlsli
+index ce8f3c9..7b44f6b 100644
+--- a/shaders/change_common.hlsli
++++ b/shaders/change_common.hlsli
+@@ -19,6 +19,7 @@ static const uint OPTION_PRIMARIES_MASK = 3u;    // bits 0-1: PRIMARIES_* (0 = a
+ static const uint OPTION_NEAR_BLACK_GUARD = 4u;  // the change pass fades NR's colour change near black
+ static const uint OPTION_CONSISTENT = 8u;        // the rebuild undoes Neutwo's compression
+ static const uint OPTION_MASK = 16u;             // the compose multiplies the change by the NR mask
++static const uint OPTION_HDR_HIGHLIGHT_RECOVERY = 32u;
+ 
+ bool IsSdr(uint encoding) {
+   return encoding == ENCODING_AUTO || encoding == ENCODING_SRGB;
+@@ -112,7 +113,19 @@ float3 Compose(uint encoding, uint primaries, float3 value, float3 change, float
+   if (all(change == float3(0.f, 0.f, 0.f))) return value;
+   const float3 original = (IsSdr(encoding) ? SrgbDecode(saturate(value)) : ToSceneLinear(encoding, primaries, value, scale));
+   if (!all(isfinite(original)) || !all(isfinite(change))) return value;
+-  const float3 rebuilt = Rebuild(encoding, original, change, transfer_strength, color_strength, options, chroma_clamp);
++  float3 rebuilt = Rebuild(encoding, original, change, transfer_strength, color_strength, options, chroma_clamp);
++  // RTX Remix's two highlight tests, using Uplift's own pre-NR curve at output resolution.
++  // Both peaks come from the original pixel. Blend in linear light before re-encoding HDR.
++  [branch] if ((options & OPTION_HDR_HIGHLIGHT_RECOVERY) != 0u && !IsSdr(encoding)) {
++    const float peak = max(original.r, max(original.g, original.b));
++    if (peak > 1.f) {
++      const float3 proxy = EncodeLinear(encoding, original);
++      const float shoulder = max(proxy.r, max(proxy.g, proxy.b));
++      const float weight = smoothstep(1.f, 8.f, peak) * smoothstep(0.75f, 0.99f, shoulder);
++      if (weight >= 1.f) return value;
++      rebuilt = lerp(rebuilt, original, weight);
++    }
++  }
+   const float3 stored =
+       (IsSdr(encoding) ? SrgbEncode(GamutClip(rebuilt)) : FromSceneLinear(encoding, primaries, rebuilt, scale));
+   return (all(isfinite(stored)) ? stored : value);
+diff --git a/src/addon/frame_config.cpp b/src/addon/frame_config.cpp
+index 37d8847..a3a6e83 100644
+--- a/src/addon/frame_config.cpp
++++ b/src/addon/frame_config.cpp
+@@ -24,6 +24,7 @@ sources::LookConfig LookConfigFrom(const ui::Settings& settings,
+           .transfer = settings.neural_transfer,
+           .chroma_clamp = settings.chroma_clamp,
+           .near_black_guard = settings.near_black_guard,
++          .hdr_highlight_recovery = settings.hdr_highlight_recovery,
+       },
+       .later_controls = later_controls,
+       .mask = (settings.mask == ui::MaskMode::AUTO),
+diff --git a/src/color/color_pipeline.hpp b/src/color/color_pipeline.hpp
+index 03238c6..8d69037 100644
+--- a/src/color/color_pipeline.hpp
++++ b/src/color/color_pipeline.hpp
+@@ -23,6 +23,7 @@ inline constexpr uint32_t PRIMARIES_MASK = 3u;    // bits 0-1: the SourcePrimari
+ inline constexpr uint32_t NEAR_BLACK_GUARD = 4u;  // read by the change pass
+ inline constexpr uint32_t CONSISTENT = 8u;        // read by the compose
+ inline constexpr uint32_t MASK = 16u;             // set by RecordDecode/RecordComputeDecode when a mask is given
++inline constexpr uint32_t HDR_HIGHLIGHT_RECOVERY = 32u;
+ }  // namespace shader_options
+ 
+ struct EncodePass {
+diff --git a/src/color/reference.cpp b/src/color/reference.cpp
+index 73755da..9e5e0ba 100644
+--- a/src/color/reference.cpp
++++ b/src/color/reference.cpp
+@@ -300,7 +300,22 @@ Rgb Compose(Encoding encoding, Rgb value, const ChangeTexel& change, float input
+   const Rgb original = (IsSdr(encoding) ? SrgbDecode(Saturate(value)) : ToSceneLinear(encoding, value, input_scale, primaries));
+   const bool finite_change = std::isfinite(change.stops) && std::isfinite(change.chroma_a) && std::isfinite(change.chroma_b);
+   if (!IsFinite(original) || !finite_change) return value;
+-  const Rgb rebuilt = Rebuild(encoding, original, change, options);
++  Rgb rebuilt = Rebuild(encoding, original, change, options);
++  if (options.hdr_highlight_recovery && !IsSdr(encoding)) {
++    const float peak = std::max({original.r, original.g, original.b});
++    if (peak > 1.f) {
++      const Rgb proxy = SrgbEncode(GamutClip(NeutwoLuminance(original)));
++      const float shoulder = std::max({proxy.r, proxy.g, proxy.b});
++      const auto smoothstep = [](float low, float high, float x) {
++        const float t = std::clamp((x - low) / (high - low), 0.f, 1.f);
++        return t * t * (3.f - 2.f * t);
++      };
++      const float weight = smoothstep(1.f, 8.f, peak) * smoothstep(0.75f, 0.99f, shoulder);
++      if (weight >= 1.f) return value;
++      rebuilt = {std::lerp(rebuilt.r, original.r, weight), std::lerp(rebuilt.g, original.g, weight),
++                 std::lerp(rebuilt.b, original.b, weight)};
++    }
++  }
+   const Rgb stored = (IsSdr(encoding) ? SrgbEncode(GamutClip(rebuilt)) : FromSceneLinear(encoding, rebuilt, input_scale, primaries));
+   return (IsFinite(stored) ? stored : value);
+ }
+diff --git a/src/color/reference.hpp b/src/color/reference.hpp
+index 0f094ac..a0385c1 100644
+--- a/src/color/reference.hpp
++++ b/src/color/reference.hpp
+@@ -67,6 +67,7 @@ struct RebuildOptions {
+   float color_strength = 1.f;
+   bool consistent = false;   // NeuralTransfer = Consistent: HDR paths only
+   float chroma_clamp = 0.f;  // stops; 0 = off
++  bool hdr_highlight_recovery = false;
+ };
+ // One output pixel from its stored `value` and the final change; a zero change returns `value` exactly, and so
+ // does a non-finite original or result.
+diff --git a/src/sources/look_plan.hpp b/src/sources/look_plan.hpp
+index 992df8b..b71c4ce 100644
+--- a/src/sources/look_plan.hpp
++++ b/src/sources/look_plan.hpp
+@@ -33,6 +33,7 @@ struct ColorFixes {
+   color::NeuralTransfer transfer = color::NeuralTransfer::BOUNDED_RATIO;
+   float chroma_clamp = 0.f;      // stops; 0 = off
+   bool near_black_guard = false;
++  bool hdr_highlight_recovery = false;
+   friend bool operator==(const ColorFixes&, const ColorFixes&) = default;
+ };
+ 
+diff --git a/src/sources/pipeline_rules.hpp b/src/sources/pipeline_rules.hpp
+index 93fb1e5..c5538b1 100644
+--- a/src/sources/pipeline_rules.hpp
++++ b/src/sources/pipeline_rules.hpp
+@@ -42,6 +42,7 @@ inline constexpr float AUTO_BLEND_METER = 1.f;
+ [[nodiscard]] inline uint32_t ShaderOptions(const ColorFixes& fixes) {
+   return static_cast<uint32_t>(fixes.primaries)  // the shaders resolve AUTO per encoding
+          | (fixes.near_black_guard ? color::shader_options::NEAR_BLACK_GUARD : 0u)
++         | (fixes.hdr_highlight_recovery ? color::shader_options::HDR_HIGHLIGHT_RECOVERY : 0u)
+          | (fixes.transfer == color::NeuralTransfer::CONSISTENT ? color::shader_options::CONSISTENT : 0u);
+ }
+ 
+diff --git a/src/ui/localization.cpp b/src/ui/localization.cpp
+index d5f49ee..d033d2f 100644
+--- a/src/ui/localization.cpp
++++ b/src/ui/localization.cpp
+@@ -143,6 +143,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
+     {"Blend", "混合"},
+     {"Blend (game to meter)", "混合比例（游戏曝光至测光值）"},
+     {"Blend {:.0f} %", "混合 {:.0f} %"},
++    {"Blends the original HDR colour back into very bright lights compressed by NR's input curve.", "对于受到 NR 输入曲线压缩的高亮光源，混合还原其原始 HDR 颜色。"},
+     {"Bounded ratio", "有界比率"},
+     {"Bright specks up to this size, such as glints, keep NR's normal result. Larger sizes can also unprotect tiny face details like catchlights. 0 turns it off.", "不超过此尺寸的亮点（如反光）会保留 NR 的常规处理结果。值越大，越可能不再保护眼睛高光等微小面部细节。0 表示关闭。"},
+     {"Brightening", "提亮"},
+@@ -360,6 +361,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
+     {"Grace (seconds)", "显存保留时间（秒）"},
+     {"Greyed: {}", "已禁用：{}"},
+     {"Greyed: {}\n{}", "已禁用：{}\n{}"},
++    {"HDR highlight recovery", "HDR 高光恢复"},
+     {"HDR10 HLG output is not supported", "不支持 HDR10 HLG 输出"},
+     {"HUD", "界面"},
+     {"HUD-less image", "无 HUD 图像"},
+diff --git a/src/ui/overlay.cpp b/src/ui/overlay.cpp
+index 1eda7dd..d2adbcb 100644
+--- a/src/ui/overlay.cpp
++++ b/src/ui/overlay.cpp
+@@ -1137,7 +1137,7 @@ static bool DrawOverlayContent(const OverlayView& view, Settings* settings, Over
+     widgets::NextGap(style::BlockGap());
+     widgets::PairedGroups("##guide_groups", [&] {
+       widgets::GroupHeading("Colour conversion");
+-      rows({"LinearUnitNits", "SourcePrimaries", "NeuralTransfer", "ChromaClamp", "NearBlackGuard"});
++      rows({"LinearUnitNits", "SourcePrimaries", "NeuralTransfer", "ChromaClamp", "NearBlackGuard", "HdrHighlightRecovery"});
+     }, [&] {
+       widgets::GroupHeading("Motion and game state");
+       rows({"MotionScaleX", "MotionScaleY", "ChainedHistory", "StateRestore"});
+diff --git a/src/ui/settings.hpp b/src/ui/settings.hpp
+index 5128cf1..0bc61c6 100644
+--- a/src/ui/settings.hpp
++++ b/src/ui/settings.hpp
+@@ -279,6 +279,7 @@ struct Settings {
+   color::NeuralTransfer neural_transfer = color::NeuralTransfer::BOUNDED_RATIO;
+   float chroma_clamp = 0.f;
+   bool near_black_guard = false;
++  bool hdr_highlight_recovery = false;
+   PedestalRemoval pedestal_removal = PedestalRemoval::OFF;
+   bool dlss_placement_blocked = false;       // hidden: the device-removal latch
+   uint32_t config_version = CONFIG_VERSION;  // hidden: the version the loaded file declared
+diff --git a/src/ui/settings_schema.cpp b/src/ui/settings_schema.cpp
+index ab90b69..267f7fd 100644
+--- a/src/ui/settings_schema.cpp
++++ b/src/ui/settings_schema.cpp
+@@ -997,6 +997,15 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
+         .get = [](const Settings& s) { return Flag(s.near_black_guard); },
+         .set = [](Settings& s, double v) { s.near_black_guard = (v != 0.0); },
+     },
++    {
++        .key = "HdrHighlightRecovery",
++        .kind = SettingKind::BOOL,
++        .section = SettingSection::FIXES_COLOR,
++        .label = "HDR highlight recovery",
++        .tooltip = "Blends the original HDR colour back into very bright lights compressed by NR's input curve.",
++        .get = [](const Settings& s) { return Flag(s.hdr_highlight_recovery); },
++        .set = [](Settings& s, double v) { s.hdr_highlight_recovery = (v != 0.0); },
++    },
+     {
+         .key = "PedestalRemoval",
+         .kind = SettingKind::CHOICE,
+diff --git a/src/ui/status_text.cpp b/src/ui/status_text.cpp
+index f31b1ee..8f6a8f6 100644
+--- a/src/ui/status_text.cpp
++++ b/src/ui/status_text.cpp
+@@ -476,7 +476,8 @@ std::string_view ColorFixUnavailable(std::string_view key, std::optional<color::
+     const bool linear = (*encoding == color::Encoding::LINEAR_BT709 || *encoding == color::Encoding::SCRGB || *encoding == color::Encoding::SCRGB_NL);
+     return (linear ? std::string_view() : LINEAR_UNIT_REASON);
+   }
+-  if ((key == "SourcePrimaries" || key == "NeuralTransfer") && color::IsSdr(*encoding)) return SRGB_FIX_REASON;
++  if ((key == "SourcePrimaries" || key == "NeuralTransfer" || key == "HdrHighlightRecovery") && color::IsSdr(*encoding))
++    return SRGB_FIX_REASON;
+   return {};
+ }
+ 
+diff --git a/src/ui/status_text.hpp b/src/ui/status_text.hpp
+index 510664b..078f248 100644
+--- a/src/ui/status_text.hpp
++++ b/src/ui/status_text.hpp
+@@ -280,7 +280,7 @@ struct BeforeFgFacts {
+ // Why Diffuse white, and Manual exposure with it, does nothing on the shown image (DIFFUSE_WHITE_SRGB_REASON), or empty; nullopt, before a
+ // frame has resolved the encoding, greys nothing.
+ [[nodiscard]] std::string_view DiffuseWhiteUnavailable(std::optional<color::Encoding> encoding);
+-// Why the Colour conversion row `key` (LinearUnitNits, SourcePrimaries, NeuralTransfer) does nothing on the shown image, or empty; nullopt greys nothing.
++// Why the Colour conversion row `key` does nothing on the shown image, or empty. A missing encoding greys nothing.
+ [[nodiscard]] std::string_view ColorFixUnavailable(std::string_view key, std::optional<color::Encoding> encoding);
+ 
+ // The status card, the first failing stage of the verdict ladder.

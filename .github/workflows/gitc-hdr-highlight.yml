@@ -1,0 +1,63 @@
+name: GITC Uplift HDR highlight test
+on:
+  push:
+    branches: [ci/gitc-hdr-highlight-recovery]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ghostinthecamera/GITC-Uplift
+          ref: 82db9512097c50057676f134e1bbc45a002764ca
+          path: uplift
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: ca4ece43971296ea761ab4d80425b2bdc142db71
+          path: vk
+          persist-credentials: false
+      - name: Prepare GITC 2.1.0 and Microsoft DXC
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -C uplift apply --check --ignore-space-change ../hdr-highlight-recovery.patch
+          if ($LASTEXITCODE) { throw 'Patch check failed' }
+          git -C uplift apply --ignore-space-change ../hdr-highlight-recovery.patch
+          if ($LASTEXITCODE) { throw 'Patch failed' }
+          git -C uplift diff --stat
+          $zip = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+          Invoke-WebRequest -Uri 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113') { throw 'DXC checksum failed' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP/dxc"
+          Copy-Item "$env:RUNNER_TEMP/dxc/bin/x64" -Destination vk/Bin -Recurse
+          "VULKAN_SDK=$env:GITHUB_WORKSPACE\vk" | Out-File $env:GITHUB_ENV -Append
+          "$env:GITHUB_WORKSPACE\vk\Bin" | Out-File $env:GITHUB_PATH -Append
+      - name: Build the Windows x64 add-on with MSVC
+        shell: cmd
+        working-directory: uplift
+        run: |
+          set CMAKE_BUILD_PARALLEL_LEVEL=4
+          call build.cmd release
+          if errorlevel 1 exit /b 1
+          if not exist build\release\gitc-uplift.addon64 exit /b 1
+      - name: Package for 64-bit games
+        run: |
+          New-Item -ItemType Directory -Path out | Out-Null
+          Copy-Item uplift/build/release/gitc-uplift.addon64, uplift/LICENSE, uplift/THIRD_PARTY_NOTICES.md out/
+          Get-FileHash out/gitc-uplift.addon64 -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: GITC-Uplift-2.1.0-HDR-highlight-recovery-x64
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
