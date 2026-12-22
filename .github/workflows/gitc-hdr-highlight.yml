@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: "!startsWith(github.event.head_commit.message, '[verify]')"
     runs-on: windows-2025
     timeout-minutes: 25
     defaults:
@@ -61,3 +62,42 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 14
+
+  verify:
+    if: startsWith(github.event.head_commit.message, '[verify]')
+    runs-on: windows-2025
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Fetch the original test artifact
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/NostromoUS/HSF/actions/artifacts/17535959939/zip > test.zip
+      - name: Check archive, Windows x64 exports and recovery toggle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash test.zip -Algorithm SHA256).Hash
+          if ($hash -ne '0923148be7e1f7c076877fe0c17b82224df453c16e3093edca0e9560b1347991') { throw "Unexpected ZIP hash $hash" }
+          Expand-Archive test.zip -DestinationPath package
+          $files = (Get-ChildItem package -Recurse -File).Name | Sort-Object
+          if (($files -join ',') -ne 'gitc-uplift.addon64,LICENSE,THIRD_PARTY_NOTICES.md') { throw "Unexpected files $files" }
+          $path = (Resolve-Path package/gitc-uplift.addon64).Path
+          $bytes = [IO.File]::ReadAllBytes($path)
+          $pe = [BitConverter]::ToInt32($bytes, 60)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, ($pe+4)) -ne 0x8664 -or !([BitConverter]::ToUInt16($bytes, ($pe+22)) -band 0x2000)) { throw 'Expected a Windows x64 DLL' }
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($label in @('HdrHighlightRecovery', 'HDR highlight recovery', '2.1.0+82db951')) {
+            if (!$ascii.Contains($label)) { throw "Missing $label" }
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dump = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $exports = & $dump.FullName /exports $path | Out-String
+          foreach ($entry in 'AddonInit','AddonUninit','NAME','DESCRIPTION') {
+            if ($exports -notmatch "\b$entry\b") { throw "Missing export $entry" }
+          }
+          $addonHash = (Get-FileHash $path -Algorithm SHA256).Hash
+          Write-Output "::notice title=GITC verified::x64, ReShade exports, HDR option and ZIP hash verified. Add-on SHA256 $addonHash"
