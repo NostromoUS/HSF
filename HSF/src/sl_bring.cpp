@@ -858,6 +858,7 @@ void AfterSwapChain(HRESULT hr, IUnknown* swap_chain, UINT game_flags, HMODULE r
   if (SUCCEEDED(hr) && swap_chain != nullptr) {
     g_made_table = *reinterpret_cast<void***>(swap_chain);
     g_made_swap_chain = swap_chain;
+    if (t_game_queue != nullptr) hsf::fp16swap::PrepareOutput(swap_chain, &Line);
     g_present_owner.clear();
     CheckPresentOwner();
     if (controlrr::chain.exchange(nullptr)) xmx::tagstates::SetExternalHud();
@@ -1076,7 +1077,7 @@ void CheckColourSpace() {
   if (FAILED(native->QueryInterface(IID_PPV_ARGS(&swap)))) return;
   DXGI_COLOR_SPACE_TYPE had = DXGI_COLOR_SPACE_CUSTOM;
   UINT size = sizeof(had);
-  const uint32_t has = SUCCEEDED(swap->GetPrivateData(SKID_SWAP_CHAIN_COLOR_SPACE, &size, &had)) && size == sizeof(had) ? static_cast<uint32_t>(had) : UINT32_MAX;
+  const uint32_t has = SUCCEEDED(swap->GetPrivateData(hsf::fp16swap::SKID_SWAP_CHAIN_COLOR_SPACE, &size, &had)) && size == sizeof(had) ? static_cast<uint32_t>(had) : UINT32_MAX;
   if (native == g_space_on && want == g_space_set && has == g_space_has) return;
   g_space_on = native;
   g_space_set = want;
