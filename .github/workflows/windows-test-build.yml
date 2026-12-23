@@ -1,8 +1,8 @@
-name: HSF Control and Lost Judgment test build
+name: HSF Lost Judgment queue startup test
 
 on:
   push:
-    branches: [hsf-control-lj-test-build]
+    branches: [hsf-lj-queue-test-build]
   workflow_dispatch:
 
 permissions:
@@ -137,17 +137,18 @@ jobs:
           if (!(Select-String -Path HSF/src/motion_timing.h -SimpleMatch 'DLSS_RESUME_MS = 100;')) {
             throw 'Missing 100 ms reactivation'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Lost Judgment: starting Streamline on first D3D12 graphics queue')) {
+            throw 'Missing Lost Judgment queue startup change'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Stage the update for an existing x64 installation
         shell: pwsh
         run: |
-          $support = "package/HSF_streamline"
-          $notices = "$support/licenses/HSF"
+          $notices = "package/licenses/HSF"
           New-Item -ItemType Directory -Force $notices | Out-Null
           Copy-Item build/hsf.addon64 package/
-          Copy-Item build/hsf-dlssg-helper64.exe,build/hsf-monitor.exe $support
           Copy-Item LICENSE,THIRD_PARTY_NOTICES.md $notices
           $thirdParty = Get-ChildItem HSF/third_party -File -Recurse |
             Where-Object { $_.Name -match '^(LICENSE.*|OFL[.]txt)$' -or $_.Directory.Name -eq 'LICENSES' }
@@ -157,16 +158,12 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $output) | Out-Null
             Copy-Item $file.FullName $output
           }
-          foreach ($path in @("package/hsf.addon64", "$support/hsf-dlssg-helper64.exe", "$support/hsf-monitor.exe")) {
-            $hash = (Get-FileHash -Algorithm SHA256 $path).Hash
-            "$path SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
-          }
 
       - name: Upload the clean x64 update
         id: archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-0.13-Control-LostJudgment-HDR-AutoUI-1x1-100ms-x64
+          name: HSF-0.13-LostJudgment-QueueStart-x64
           path: package/
           if-no-files-found: error
 

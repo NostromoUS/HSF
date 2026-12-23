@@ -5746,6 +5746,26 @@ void OnSlBringPresent(effect_runtime* runtime) {
 
 bool g_in_helper = false;  // True inside HSF's own DLSS-G helper process.
 
+#ifdef HSF_SL_GAME
+bool g_bring_on_queue = false;
+
+void StartBringIn(device* dev) {
+  hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
+  LeaveFailedBringIn();
+}
+
+// Lost Judgment releases a temporary D3D12 device without creating a queue.
+// Start on the rendering device's first direct queue, before CreateSwapChainForHwnd.
+void OnBringGraphicsQueue(command_queue* queue) {
+  device* const dev = queue->get_device();
+  if (dev->get_api() != device_api::d3d12 || (queue->get_type() & command_queue_type::graphics) == 0) return;
+  static std::atomic<bool> started{false};
+  if (started.exchange(true)) return;
+  Log("Lost Judgment: starting Streamline on first D3D12 graphics queue");
+  StartBringIn(dev);
+}
+#endif
+
 void OnInitDevice([[maybe_unused]] device* dev) {
   // Vulkan probe: the planned bridge hands the game's frames to the helper through images and a fence shared with NT handles, made through
   // ReShade on the game's device. ReShade's layer can do that only when it turned on the external memory and semaphore extensions.
@@ -5767,8 +5787,8 @@ void OnInitDevice([[maybe_unused]] device* dev) {
   }
 #ifdef HSF_SL_GAME
   if (g_sl_bring && dev->get_api() == device_api::d3d12) {
-    hsf::slbring::NoteDevice(reinterpret_cast<void*>(dev->get_native()));
-    LeaveFailedBringIn();
+    if (g_bring_on_queue) Log("Lost Judgment: waiting for a D3D12 graphics queue before starting Streamline");
+    else StartBringIn(dev);
   }
 #endif
 }
@@ -10221,6 +10241,8 @@ void RegisterEvents() {
 #ifdef HSF_SL_GAME
   reshade::register_event<reshade::addon_event::reshade_present>(OnMotionPresent);
   if (g_sl_bring) {
+    g_bring_on_queue = GetModuleHandleW(L"LostJudgment.exe") == GetModuleHandleW(nullptr);
+    if (g_bring_on_queue) reshade::register_event<reshade::addon_event::init_command_queue>(OnBringGraphicsQueue);
     reshade::register_event<reshade::addon_event::init_effect_runtime>(OnBringRuntimeInit);
     reshade::register_event<reshade::addon_event::present>(SyncOutputRuntime);
     reshade::register_event<reshade::addon_event::reshade_present>(OnSlBringPresent);
