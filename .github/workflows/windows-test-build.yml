@@ -1,8 +1,8 @@
-name: HSF Control-RR and automatic XeFG UI checks
+name: HSF Control and Lost Judgment test build
 
 on:
   push:
-    branches: [hsf-control-rr-auto-ui-test-build]
+    branches: [hsf-control-lj-test-build]
   workflow_dispatch:
 
 permissions:
@@ -131,6 +131,12 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('XeFG automatic UI')) {
             throw 'Missing automatic XeFG UI detection'
           }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('DlssWait: ignoring 1x1 DLSS motion vectors (AUTO SWITCH off)')) {
+            throw 'Missing 1x1 motion guard'
+          }
+          if (!(Select-String -Path HSF/src/motion_timing.h -SimpleMatch 'DLSS_RESUME_MS = 100;')) {
+            throw 'Missing 100 ms reactivation'
+          }
           $digest = (Get-FileHash build/hsf.addon64 -Algorithm SHA256).Hash
           "hsf.addon64 SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
 
@@ -160,7 +166,7 @@ jobs:
         id: archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-0.13-Control-RR-AutoUI-PR24-x64
+          name: HSF-0.13-Control-LostJudgment-HDR-AutoUI-1x1-100ms-x64
           path: package/
           if-no-files-found: error
 
@@ -197,54 +203,3 @@ jobs:
           }
           $addon = (Get-FileHash 'verified/hsf.addon64' -Algorithm SHA256).Hash
           Write-Host "::notice::All $($original.Count) downloaded files match. hsf.addon64 SHA-256 $addon"
-
-  standalone:
-    name: Check ${{ matrix.feature }} independently
-    runs-on: windows-2025
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - feature: Control-RR HDR10 bridge
-            revision: 'fd4a60e0242470e1f3967c6d32675b23cbc9b80c'
-          - feature: Automatic XeFG UI
-            revision: 'ac3c867822e0e3f1824e5af447689754a3c8c008'
-    steps:
-      - name: Check out the isolated change
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.revision }}
-
-      - name: Prepare NVIDIA Streamline SDK 2.14.1
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'streamline-sdk.zip'
-          $url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.1/streamline-sdk-v2.14.1.zip'
-          Invoke-WebRequest -Uri $url -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '92c4d954631a1710da86ca3fa8d5034f2b9503838c95fc4ae977ae149319781b') {
-            throw 'Streamline SDK checksum mismatch'
-          }
-          $unpacked = Join-Path $env:RUNNER_TEMP 'streamline-sdk'
-          Expand-Archive $archive $unpacked
-          $library = Get-ChildItem $unpacked -Recurse -File -Filter 'sl.interposer.lib' |
-            Where-Object { $_.FullName -like '*\lib\x64\sl.interposer.lib' } | Select-Object -First 1
-          if (!$library) { throw 'Missing x64 Streamline import library' }
-          $sdk = $library.Directory.Parent.Parent.FullName
-          if (!(Test-Path (Join-Path $sdk 'include/sl.h'))) { throw 'Missing Streamline headers' }
-          New-Item -ItemType Junction -Path 'Streamline SDK' -Target $sdk | Out-Null
-
-      - name: Build the x64 add-on and helper
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
-          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build build --target hsf_addon hsf_dlssg_helper --parallel 4 > build-output.txt 2>&1
-          if errorlevel 1 (
-            type build-output.txt
-            for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
-            exit /b 1
-          )
-          type build-output.txt
