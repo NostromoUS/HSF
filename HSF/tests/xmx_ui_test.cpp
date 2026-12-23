@@ -113,6 +113,8 @@ bool CheckTags() {
   tags.Record(&a, 0, UI_READ, W, H, 123);
   tags.Record(&a, 0, UINT32_MAX, W, H, 124);
   if (tags.Take(&a, W, H, 125).id) return false;
+  tags.Record(&a, 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, W, H, 126);
+  if (tags.Take(&a, W, H, 127).id) return false;
   tags.Record(&a, 0, UI_READ, W, H, 130);
   return !tags.Take(&a, W, H, 631).id;
 }
