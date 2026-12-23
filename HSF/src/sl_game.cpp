@@ -149,6 +149,12 @@ struct TagSeen {
 };
 constexpr uint32_t MAX_TAG_LINES = 60;
 TagSeen g_tags[64];
+std::atomic<uint32_t> g_viewport{0};
+// Only game tags count here. HSF's own optical tags also update g_mv_width.
+// Keep the affected viewports under g_lock. The common case (none) needs no extra lock.
+uint32_t g_placeholder_views[std::size(g_tags)]{};
+std::atomic<size_t> g_placeholder_count{0};
+std::atomic<bool> g_wait_for_dlss{false};
 
 struct FeatureSeen {
   uint32_t feature;
@@ -292,6 +298,20 @@ void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bo
   const uint32_t width = have_desc ? static_cast<uint32_t>(desc.Width) : res.width;
   const uint32_t height = have_desc ? desc.Height : res.height;
   const uint32_t format = have_desc ? static_cast<uint32_t>(desc.Format) : res.nativeFormat;
+  if (tag.type == sl::kBufferTypeMotionVectors) {
+    const uint32_t vp = viewport == UINT32_MAX ? g_viewport.load(std::memory_order_relaxed) : viewport;
+    const bool placeholder = motiontiming::Placeholder(width, height) || motiontiming::Placeholder(tag.extent.width, tag.extent.height);
+    const size_t count = g_placeholder_count.load(std::memory_order_relaxed);
+    auto* const end = g_placeholder_views + count;
+    auto* const found = std::find(g_placeholder_views, end, vp);
+    if (placeholder && found == end && count < std::size(g_placeholder_views)) {
+      *end = vp;
+      g_placeholder_count.store(count + 1, std::memory_order_relaxed);
+    } else if (!placeholder && found != end) {
+      *found = g_placeholder_views[count - 1];
+      g_placeholder_count.store(count - 1, std::memory_order_relaxed);
+    }
+  }
 
   bool new_texture = true;
   for (uint32_t i = 0; i < seen->native_count; ++i)
@@ -417,7 +437,6 @@ std::atomic<bool> g_drive{false};
 std::atomic<bool> g_allowed{false};
 std::atomic<bool> g_focus_hold{false};  // the game's window is not in front, or only just came back: generation off (SetFocusHold)
 std::atomic<uint32_t> g_want_frames{1};
-std::atomic<uint32_t> g_viewport{0};
 std::atomic<ULONGLONG> g_last_evaluate{0};
 std::atomic<uint32_t> g_evaluate_streak{0};
 std::atomic<uint32_t> g_mv_width{0}, g_mv_height{0};
@@ -621,6 +640,11 @@ void NoteGameVectors(const sl::FrameToken* frame, uint32_t viewport, const sl::R
 
 // The game's own data, from its evaluates or from its own tags, came recently and in a run.
 bool GameDataFlowing(ULONGLONG now, ULONGLONG gone_ms) {
+  if (g_wait_for_dlss.load(std::memory_order_relaxed) && g_placeholder_count.load(std::memory_order_relaxed)) {
+    Lock lock;
+    const auto end = g_placeholder_views + g_placeholder_count.load(std::memory_order_relaxed);
+    if (std::find(g_placeholder_views, end, g_viewport.load(std::memory_order_relaxed)) != end) return false;
+  }
   return (now - g_last_evaluate.load(std::memory_order_relaxed) <= gone_ms && g_evaluate_streak.load(std::memory_order_relaxed) >= EVALUATE_STREAK_TO_START) ||
          (now - g_last_game_vectors.load(std::memory_order_relaxed) <= gone_ms && g_game_vectors_streak.load(std::memory_order_relaxed) >= EVALUATE_STREAK_TO_START);
 }
@@ -840,8 +864,11 @@ void TagForGeneration(const sl::FrameToken& frame, const sl::BaseStructure** inp
       tag.extent.width = width;
       tag.extent.height = height;
     }
-    if (tag.type == sl::kBufferTypeMotionVectors) NoteVectorSize(width, height);
     if (tag.type == sl::kBufferTypeMotionVectors) {
+      // Skip only HSF's extra tag for generation. The game's DLSS call still goes through.
+      if (g_wait_for_dlss.load(std::memory_order_relaxed) &&
+          (motiontiming::Placeholder(width, height) || motiontiming::Placeholder(tag.extent.width, tag.extent.height))) continue;
+      NoteVectorSize(width, height);
       if (const VectorsHook hook = g_vectors_hook.load(std::memory_order_acquire)) {
         const uint32_t extent[4] = {tag.extent.left, tag.extent.top, tag.extent.width, tag.extent.height};
         const float scale[2] = {g_mvec_scale_x.load(std::memory_order_relaxed), g_mvec_scale_y.load(std::memory_order_relaxed)};
@@ -1816,6 +1843,7 @@ void Start(const wchar_t* log_path, bool drive, bool dynamic_resolution_known) {
   g_evaluate_streak.store(0);
   g_last_evaluate.store(0);
   g_last_game_vectors.store(0);
+  g_placeholder_count.store(0);
   g_game_vectors_streak.store(0);
   g_last_frame.store(nullptr);
   g_last_game_constants.store(0);
@@ -2320,7 +2348,8 @@ void Poll() {
   }
 }
 
-void SetGeneration(bool allowed, uint32_t frames) {
+void SetGeneration(bool allowed, uint32_t frames, bool wait_for_dlss) {
+  g_wait_for_dlss.store(wait_for_dlss, std::memory_order_relaxed);
   g_allowed.store(allowed, std::memory_order_relaxed);
   g_want_frames.store(frames, std::memory_order_relaxed);
 }
