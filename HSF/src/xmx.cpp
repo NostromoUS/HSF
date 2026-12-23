@@ -1,7 +1,7 @@
 // See xmx.h. Ported from MFGAdaUnlock-RenoDx by ImDreamt (MIT, Copyright (c) 2026 ImDreamt), commit 8b854ff: the hook from
 // xmx_hook.hpp, the generator from xmx_generator.hpp, the decisions from xmx_policy.hpp. HSF's changes: HSF's own hook patcher
 // (hook_patch.h) in place of Detours, HSF.log in place of ReShade's log, the Intel files in HSF_streamline (or next to HSF.ini), and background discovery of generator modules. The multi-frame model
-// (3x to 6x) is in xmx_model.cpp. Not ported yet: the HUD composition (step 6), the panel and support report.
+// (3x to 6x) is in xmx_model.cpp. Not ported yet: the panel and support report.
 #include "xmx.h"
 
 #include <windows.h>
@@ -28,6 +28,7 @@
 #include "xmx_model.h"
 #include "xmx_discovery.h"
 #include "xmx_tensor.h"
+#include "xmx_ui.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -56,7 +57,7 @@ void Line(const char* format, ...) {
 // makes the frames, since a repeated frame looks the same to an fps counter.
 std::atomic<uint64_t> g_made{0}, g_repeated{0}, g_refused{0};
 // Real frames captured, and how many of them came with a HUD-less image, which XeFG uses to keep the UI still.
-std::atomic<uint64_t> g_captured{0}, g_hudless{0};
+std::atomic<uint64_t> g_captured{0}, g_hudless{0}, g_ui_requests{0}, g_ui_generated{0};
 // XeFG's GPU time (GpuTimer): the sum and how many generated frames it covers, since the last line.
 std::atomic<uint64_t> g_gpu_ns{0}, g_gpu_count{0};
 uint64_t g_stats_tick = 0;
@@ -106,6 +107,13 @@ void Stats() {
            static_cast<unsigned long long>(made - g_stats_made), timed != 0 ? static_cast<double>(gpu_ns) / static_cast<double>(timed) / 1e6 : 0.0, static_cast<unsigned long long>(repeated - g_stats_repeated),
            static_cast<unsigned long long>(refused - g_stats_refused), static_cast<unsigned long long>(hudless - g_stats_hudless),
            static_cast<unsigned long long>(captured - g_stats_captured));
+  const uint64_t requests = g_ui_requests.exchange(0, std::memory_order_relaxed);
+  const uint64_t composed = g_ui_generated.exchange(0, std::memory_order_relaxed);
+  if (requests) {
+    const size_t length = strlen(text);
+    snprintf(text + length, sizeof(text) - length, ", native RGBA8: %llu/%llu generated",
+             static_cast<unsigned long long>(composed), static_cast<unsigned long long>(requests));
+  }
   // How many of XeFG's network programs ran on the tensor cores, of those that can. Nothing is added when they are not used.
   const tensor::Status cores = tensor::Snapshot();
   const uint64_t launches = cores.launches - g_stats_launches, shaders = cores.fallbacks - g_stats_fallbacks;
@@ -134,7 +142,7 @@ constexpr uint64_t kRetireAfterPairs = 16;
 // filling the VRAM.
 constexpr uint32_t kMaxContexts = 16;
 // A longer gap between real frames is a pause, not a pair to interpolate.
-constexpr uint64_t kStalePairMs = 500;
+constexpr uint64_t kStalePairMs = ui::kLifetimeMs;
 
 // Keeps resources alive until the commands that used them have finished.
 template <class T>
@@ -155,6 +163,7 @@ class RetireQueue {
 struct ContextShape {
   const void* device;
   uint32_t width, height, format, flags;
+  bool use_ui;
   friend constexpr bool operator==(const ContextShape&, const ContextShape&) = default;
 };
 
@@ -280,8 +289,13 @@ static_assert(offsetof(ExecuteParams, outputCount) == 0x240 && offsetof(ExecuteP
 static_assert(offsetof(ExecuteParams, firstFrame) == 0x258 && sizeof(ExecuteParams) == 0x260);
 constexpr uint32_t kMaxFrames = 5;
 
+// XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_UITEXTURE in XeFG 1.3.
+constexpr uint32_t kBackbufferUiTexture = 2;
+static_assert(offsetof(InitParams, uiMode) == 0x48 && offsetof(ExecuteParams, uiComposition) == 0x254);
+
 struct Copies {
-  ComPtr<ID3D12Resource> backbuffer, depth, motion, hudless;
+  ComPtr<ID3D12Resource> backbuffer, depth, motion, hudless, ui;
+  uint64_t ui_id{};
   FrameData data{};
   bool valid{};
 };
@@ -359,6 +373,7 @@ struct State {
   HMODULE fg{};
   uint32_t width{}, height{}, flags{};
   DXGI_FORMAT format{};
+  bool use_ui{}, ui_disabled{};
   std::array<Copies, 2> frames;
   uint32_t current{};
   std::array<ComPtr<ID3D12Resource>, kMaxFrames> outputs;
@@ -649,7 +664,7 @@ T Value(const Parameter* params, const char* name, T fallback) {
 }
 // Each copy has a shape to follow. The old one may be in a command list still on the GPU (dynamic resolution, a DLSS mode change), so
 // it is retired, not released.
-bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* list, ComPtr<ID3D12Resource>& copy, ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState) {
+bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* list, ComPtr<ID3D12Resource>& copy, ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState, bool lookup = true) {
   auto& state = Get();
   if (source == nullptr) {
     if (copy) state.retired.Push(std::move(copy), state.pairs);
@@ -664,7 +679,7 @@ bool Capture(ID3D12Device* device, ID3D12GraphicsCommandList* list, ComPtr<ID3D1
   }
   // The tagged resource arrives in its tagged state, which a direct list can leave and restore. Streamline 2.14 evaluates on a compute
   // list, where graphics states (render target, depth) cannot be named, and hands NGX its inputs as non-pixel shader resources.
-  auto from = static_cast<D3D12_RESOURCE_STATES>(tagstates::StateOf(source, sourceState));
+  auto from = lookup ? static_cast<D3D12_RESOURCE_STATES>(tagstates::StateOf(source, sourceState)) : sourceState;
   constexpr auto kGraphicsOnly =
       D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
   if (list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE && (from & kGraphicsOnly) != 0) from = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -706,7 +721,7 @@ void MatchDepthAndMotion(const Parameter* params, FrameData& data) {
 constexpr uint32_t kFlagDepthInverted = 1u << 0;
 constexpr uint32_t kFlagMotionJittered = 1u << 4;
 
-bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D12_RESOURCE_DESC& output) {
+bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D12_RESOURCE_DESC& output, bool use_ui) {
   auto& state = Get();
   uint32_t flags = 0;
   if (Value<int>(params, "DLSSG.DepthInverted", 0) != 0) flags |= kFlagDepthInverted;
@@ -714,11 +729,16 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
   const auto width = static_cast<uint32_t>(output.Width);
   ComPtr<ID3D12Device> device;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
-  const policy::ContextShape wanted{device.Get(), width, output.Height, static_cast<uint32_t>(output.Format), flags};
-  if (state.context != nullptr && wanted == policy::ContextShape{state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags}) return true;
+  const policy::ContextShape wanted{device.Get(), width, output.Height, static_cast<uint32_t>(output.Format), flags, use_ui};
+  const policy::ContextShape current{state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags, state.use_ui};
+  if (state.context != nullptr && wanted == current) return true;
   // A shape XeFG refused is not retried every frame, but another shape (a resolution or HDR change) is.
   if (state.refused && wanted == state.refusedShape) return false;
-  if (state.context != nullptr) {
+  // A UI gap changes the XeFG init mode only. Keep the real frame history
+  // and the output textures so that normal XeFG can still generate this pair.
+  auto same_mode = current;
+  same_mode.use_ui = use_ui;
+  if (state.device && !(same_mode == wanted)) {
     const auto retire = [&](ComPtr<ID3D12Resource>& resource) {
       if (resource) state.retired.Push(std::move(resource), state.pairs);
       resource.Reset();
@@ -728,18 +748,20 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
       retire(frame.depth);
       retire(frame.motion);
       retire(frame.hudless);
+      retire(frame.ui);
       frame = {};
     }
     for (auto& texture : state.outputs) retire(texture);
-    // Its commands may be in flight, so it stays alive; kept for a return to this shape.
-    state.parked.push_back({policy::ContextShape{state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags},
-                            state.context, state.maxFrames});
+  }
+  if (state.context != nullptr) {
+    // Its commands may be in flight, so it stays alive for a return to this shape.
+    state.parked.push_back({current, state.context, state.maxFrames});
     state.context = nullptr;
     state.lastGenerated = false;
   }
+  state.use_ui = use_ui;
   for (auto it = state.parked.begin(); it != state.parked.end(); ++it) {
     if (!(it->shape == wanted) || it->maxFrames != state.maxFrames) continue;
-    // History restarts: both copies were dropped above, so the first pair is shown as the real frame.
     state.context = it->context;
     state.parked.erase(it);
     static std::atomic<bool> noted{false};
@@ -751,6 +773,11 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
     state.format = output.Format;
     state.flags = flags;
     return true;
+  }
+  // Reserve the final context slot for the standard path.
+  if (use_ui && state.contexts + 1 >= policy::kMaxContexts) {
+    state.ui_disabled = true;
+    return Prepare(list, params, output, false);
   }
   if (state.contexts >= policy::kMaxContexts) {
     Fail("the game changed its output size too many times; restart the game");
@@ -771,7 +798,7 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
   init.maxFrames = state.maxFrames;
   init.creationMask = 1;
   init.visibleMask = 1;
-  init.uiMode = 0;  // AUTO
+  init.uiMode = use_ui ? kBackbufferUiTexture : 0;  // AUTO without a compatible UI
   int result = 0;
   FollowAdapter(state.device.Get());
   uint64_t used_before = 0, used_after = 0, budget = 0;
@@ -785,6 +812,12 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
   if (measured && VideoMemory(used_after, budget))
     Line("init took %.0f MB of video memory (%.1f of %.1f GB in use now)", (static_cast<double>(used_after) - static_cast<double>(used_before)) / 1048576.0, static_cast<double>(used_after) / 1073741824.0,
          static_cast<double>(budget) / 1073741824.0);
+  if (use_ui && result != 0 && result != -100000) {
+    Line("XeFG automatic UI init refused (%d), using default XeFG", result);
+    state.context = nullptr;
+    state.ui_disabled = true;
+    return Prepare(list, params, output, false);
+  }
   if (result != 0) {
     // Found out only here: the hook goes in long before the game's output format exists, so NVIDIA's generator is already gone.
     Fail(output.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "XeFG cannot use this game's scRGB HDR output (result " + std::to_string(result) + ")"
@@ -806,6 +839,33 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
   return true;
 }
 
+struct UIInput {
+  ID3D12Resource* resource{};
+  ui::Source source{};
+};
+
+UIInput SelectUI(const Parameter* params, ID3D12Resource* back, ID3D12Resource* output, ID3D12Resource* real,
+                 ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* hudless) {
+  auto* texture = Resource(params, "DLSSG.UI");
+  if (!texture) return {};
+  const auto target = output->GetDesc();
+  const auto width = static_cast<uint32_t>(target.Width), height = target.Height;
+  auto source = ui::tags.Take(texture, width, height, GetTickCount64());
+  if (!source.id) {
+    // Some providers append valid-until-present tags after HSF's own call.
+    const auto external = tagstates::GetExternalHud();
+    if (external.ui_state == UINT32_MAX || ui::ColourFormat(target.Format) != DXGI_FORMAT_R10G10B10A2_UNORM) return {};
+    source = {ui::kExternal | external.generation, external.ui_state};
+  }
+  if (texture == back || texture == output || texture == real || texture == depth || texture == motion || texture == hudless ||
+      Resource(params, "DLSSG.UIAlpha") || !ui::Compatible(texture->GetDesc(), back->GetDesc(), target)) return {};
+  if (!ui::FullExtent(Value<unsigned int>(params, "DLSSG.UISubrectBaseX", 0u), Value<unsigned int>(params, "DLSSG.UISubrectBaseY", 0u),
+                      Value<unsigned int>(params, "DLSSG.UISubrectWidth", 0u), Value<unsigned int>(params, "DLSSG.UISubrectHeight", 0u), width, height) ||
+      !ui::FullExtent(Value<unsigned int>(params, "DLSSG.BackbufferSubrectBaseX", 0u), Value<unsigned int>(params, "DLSSG.BackbufferSubrectBaseY", 0u),
+                      Value<unsigned int>(params, "DLSSG.BackbufferSubrectWidth", 0u), Value<unsigned int>(params, "DLSSG.BackbufferSubrectHeight", 0u), width, height)) return {};
+  return {texture, source};
+}
+
 // True when this call produced what NGX expects.
 bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   auto& state = Get();
@@ -821,8 +881,13 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   }
   const auto requested = (std::max)(Value<unsigned int>(params, "DLSSG.MultiFrameCount", 1), 1u);
   const auto requestedIndex = std::clamp(Value<unsigned int>(params, "DLSSG.MultiFrameIndex", 1), 1u, requested);
+  // Multi-frame requests share the two real inputs. Consume the tag only once.
+  auto* hudless = requestedIndex == 1 ? Resource(params, "DLSSG.HUDLess") : nullptr;
+  const UIInput input = requestedIndex == 1 && !state.ui_disabled ? SelectUI(params, backbuffer, interpolated, real, depth, motion, hudless) : UIInput{};
+  const auto& last = state.frames[state.current];
+  const bool use_ui = requestedIndex == 1 ? input.resource && (!last.valid || ui::Pair(last.ui_id, input.source.id)) : state.use_ui;
   // Prepare sets `failed` itself when retrying cannot help.
-  if (!Prepare(list, params, interpolated->GetDesc())) return false;
+  if (!Prepare(list, params, interpolated->GetDesc(), use_ui)) return false;
   const auto plan = policy::PlanFrames(requested, requestedIndex, state.maxFrames);
   const auto frameCount = plan.count, frameIndex = plan.index;
   if (plan.limited && g_frames_limit.exchange(state.maxFrames) == 0)
@@ -845,7 +910,6 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     state.lastCaptureMs = now;
     state.current ^= 1;
     auto& next = state.frames[state.current];
-    auto* hudless = Resource(params, "DLSSG.HUDLess");
     const uint32_t hint = hudless ? tagstates::GetExternalHud().hudless_state : UINT32_MAX;
     const auto hudless_state = hint == UINT32_MAX ? kInputState : static_cast<D3D12_RESOURCE_STATES>(hint);
     if (!Capture(device, list, next.backbuffer, backbuffer, kBackbufferState) || !Capture(device, list, next.depth, depth, kInputState) ||
@@ -861,6 +925,18 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     data.motion = Describe(next.motion.Get());
     MatchDepthAndMotion(params, data);
     data.hudless = Describe(next.hudless.Get());
+    // Snapshot the original eight alpha bits before the game reuses its texture.
+    // Remember the first good frame after a gap even while running in AUTO.
+    next.ui_id = 0;
+    if (input.resource && !state.ui_disabled) {
+      if (Capture(device, list, next.ui, input.resource, static_cast<D3D12_RESOURCE_STATES>(input.source.state), false)) {
+        data.ui = Describe(next.ui.Get());
+        next.ui_id = input.source.id;
+      } else {
+        state.ui_disabled = true;
+        Line("XeFG automatic UI copy failed, returning to default XeFG");
+      }
+    }
     g_captured.fetch_add(1, std::memory_order_relaxed);
     if (next.hudless) g_hudless.fetch_add(1, std::memory_order_relaxed);
     void* projection = nullptr;
@@ -879,9 +955,11 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   // Without a pair the real frame is shown again.
   bool generated = false;
   auto idle = policy::Idle::None;
-  if (!previous.valid) idle = policy::Idle::NoPair;
+  if (!previous.valid || !next.valid) idle = policy::Idle::NoPair;
   else if (next.data.reset != 0) idle = policy::Idle::GameReset;
-  else if ((next.hudless != nullptr) != (previous.hudless != nullptr)) idle = policy::Idle::HudlessChanged;
+  else if (state.use_ui && (state.ui_disabled || !ui::Pair(previous.ui_id, next.ui_id) ||
+           ((next.ui_id & ui::kExternal) && next.ui_id != (ui::kExternal | tagstates::GetExternalHud().generation)))) idle = policy::Idle::NoPair;
+  else if (!state.use_ui && (next.hudless != nullptr) != (previous.hudless != nullptr)) idle = policy::Idle::HudlessChanged;
   else {
     ExecuteParams execute{};
     execute.previous = previous.data;
@@ -900,7 +978,17 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     execute.outputs = outputs;
     execute.outputBases = bases;
     execute.outputCount = static_cast<uint8_t>(frameCount);
-    execute.uiComposition = 0;  // the back buffer alone; HSF's HUD handling is plan step 6
+    if (state.use_ui) {
+      execute.previous.hudless = execute.next.hudless = {};
+      execute.uiComposition = 1;
+      g_ui_requests.fetch_add(1, std::memory_order_relaxed);
+      static std::atomic<bool> announced{false};
+      if (!announced.load(std::memory_order_relaxed) && !announced.exchange(true, std::memory_order_relaxed))
+        Line("XeFG automatic UI: BACKBUFFER_UITEXTURE with native RGBA8 %ux%u (%s)", state.width, state.height,
+             (next.ui_id & ui::kExternal) ? "external provider" : "game tag");
+    } else {
+      execute.previous.ui = execute.next.ui = {};
+    }
     execute.firstFrame = frameIndex - 1;
     execute.frameCount = 1;
     state.timer.Begin(device, list);
@@ -912,6 +1000,11 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
       result = Guarded(reinterpret_cast<unsigned char*>(state.fg) + kExecuteRva, state.context, list, &execute);
     }
     state.timer.End(list, tag);
+    if (state.use_ui && result == 0) g_ui_generated.fetch_add(1, std::memory_order_relaxed);
+    if (state.use_ui && result < 0 && result != -100000) {
+      state.ui_disabled = true;
+      Line("XeFG automatic UI refused (%d), returning to default XeFG", result);
+    }
     if (result < 0) {
       idle = policy::Idle::ExecuteError;
       g_refused.fetch_add(1, std::memory_order_relaxed);

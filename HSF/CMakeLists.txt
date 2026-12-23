@@ -126,6 +126,11 @@ else()
   target_link_libraries(frame_checks_test PRIVATE d3d12 dxgi d3dcompiler)
   target_link_options(frame_checks_test PRIVATE "/ENTRY:wmainCRTStartup")
 
+  # Verify XeFG UI selection and native RGBA8 copies on D3D12 WARP.
+  add_executable(xmx_ui_test tests/xmx_ui_test.cpp)
+  target_link_libraries(xmx_ui_test PRIVATE d3d12 dxgi)
+  target_link_options(xmx_ui_test PRIVATE "/ENTRY:wmainCRTStartup")
+
   # Offline test of the FP16 to HDR10 / sRGB pass for DLSS-G, no game needed (build\x64\hdr_out_test.exe).
   add_executable(hdr_out_test tests/hdr_out_test.cpp src/hdr_out.cpp)
   target_link_libraries(hdr_out_test PRIVATE d3d12 dxgi d3dcompiler)

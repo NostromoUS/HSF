@@ -88,6 +88,7 @@ D3D11 and DX9 games, 32-bit and 64-bit, run DLSS-G in the helper. Streamline 2.1
 | `reflex2/mouse.h`, `reflex2/mouse.cpp`, `reflex2/mouse_link.h`, `reflex2/mouse_reader.h`, `reflex2/mouse_reader.cpp` | Raw mouse motion, read by a second copy of the helper. |
 | `debug_view.h`, `debug_view.cpp` | The D3D12 DEPTH and MOTION views: exactly what DLSS-G was tagged with, drawn over the picture. |
 | `xmx.h`, `xmx.cpp` | XeMFG (EXPERIMENTAL, `FgEngine=xemfg`): the preflight of Intel's files, the hook on `nvngx_dlssg.dll`'s evaluate, and the XeFG generator inside it. Also built into the helper. Ported from MFGAdaUnlock-RenoDx (MIT). |
+| `xmx_ui.h` | Checks frame extents, texture formats and Streamline tag lifetimes for XeFG UI composition. |
 | `xmx_discovery.h`, `xmx_discovery.cpp` | Background generator discovery for the XeMFG add-on and helper. |
 | `xmx_model.h`, `xmx_model.cpp` | XeMFG's 3x to 6x: makes the 54 programs from Intel's own in memory (or finds them in the player's own MFGAdaUnlock add-on or MFG-Unlocker) and sets up the multi-frame model in `libxess_fg.dll`. Ported from MFGAdaUnlock-RenoDx and MFG-Unlocker (MIT). |
 | `xmx_tensor.h`, `xmx_tensor.cpp`, `xmx_tensor.rc`, `xmx_tensor_resource.h` | XeMFG on the tensor cores: XeFG's network programs replaced by CUDA kernels inside XeFG's own command list, with its shaders as the fallback. Ported from MFG-Unlocker (MIT). |
@@ -166,6 +167,7 @@ Offline tests and probes. CMake builds the ones it lists into `build/x64` (D3D12
 | `gpu_reserve_test.cpp` | the GPU reserve's spike count and governor against a simple card model, and one live load reading |
 | `tensor_choice_test.cpp` | XeMFG's advice on tensor cores or shaders: strong, weak and equal tensor cores, hitches, no times, a new size or multiplier |
 | `lzma_test.cpp`, `lzma_fixture.h` | the LZMA decoder on streams made by Python's `lzma` module |
+| `xmx_ui_test.cpp` | Verifies automatic UI selection for SDR and HDR10 and copies all 256 RGBA8 alpha levels on D3D12 WARP. |
 | `xmx_discovery_test.cpp` | Verifies startup and late DLL discovery, idle frame-loop behavior and how many frames XeMFG is asked for. |
 | `xmx_programs_test.cpp` | makes XeMFG's 54 programs from the `libxess_fg.dll` given on the command line, or finds them in a mod file (none of these is in the repo; `test.ps1` leaves it out) |
 | `mfg_unlock_test.cpp` | the built-in MFG unlock on every DLSS-G file on the PC, mapped without running it; the driver compiles the rewritten program for an RTX 40 |
