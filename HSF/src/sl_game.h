@@ -52,7 +52,7 @@ bool AnyCopyLoaded();
 // How many times in a row the game's started Streamline answered that DLSS-G is not loaded at all while this PC can run it (asked every 10 s). 0 once it is found.
 uint32_t DlssgMissingAsks();
 // What HSF wants, with drive on. allowed false holds generation off. frames is generated per real frame (1 = 2x).
-void SetGeneration(bool allowed, uint32_t frames);
+void SetGeneration(bool allowed, uint32_t frames, bool wait_for_dlss = false);
 // True holds generation off while the game's window is not in front and for a moment after it comes back. Crimson Desert drops its device (DXGI_ERROR_ACCESS_DENIED)
 // when its window gets focus back with frame generation on, its own or HSF's (players report the same with the game's own FG).
 void SetFocusHold(bool hold);

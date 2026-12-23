@@ -6,6 +6,10 @@
 
 namespace hsf::motiontiming {
 
+// Lost Judgment keeps submitting DLSS calls with a single motion sample in
+// menus. A non-null texture and a matching depth region do not make it usable.
+constexpr bool Placeholder(uint32_t width, uint32_t height) { return width == 1 && height == 1; }
+
 // hsf_addon.cpp: a change between the game's DLSS data and the flow has to last this long (SourceHold).
 constexpr uint64_t SOURCE_HOLD_MS = 1000;
 // hsf_addon.cpp: the game's DLSS data read through NGX counts as fresh within this many real frames and this many ms.

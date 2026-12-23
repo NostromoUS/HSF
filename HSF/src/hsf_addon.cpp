@@ -2903,7 +2903,19 @@ constexpr ULONGLONG SOURCE_HOLD_MS = hsf::motiontiming::SOURCE_HOLD_MS;
 struct SourceHold {
   bool dlss = false;
   ULONGLONG since = 0;  // when what comes first differed from the source in use
-  bool Pick(bool fresh, const char* where) {
+  bool placeholder = false;
+  bool Pick(bool fresh, const char* where, uint32_t width, uint32_t height) {
+    // A new 1x1 texture is different from a missed call. Stop immediately and
+    // start the usual hold again when real vectors return.
+    if (g_dlss_wait && MotionFrom() != 1 && hsf::motiontiming::Placeholder(width, height)) {
+      if (!placeholder) Log("DlssWait: ignoring 1x1 DLSS motion vectors (AUTO SWITCH off)");
+      placeholder = true;
+      dlss = false;
+      since = 0;
+      return false;
+    }
+    placeholder = false;
+    if (fresh) g_dlss_seen = true;
     const ULONGLONG now = GetTickCount64();
     if (fresh == dlss) {
       since = 0;
@@ -3068,9 +3080,8 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
   if (have) {
     quiet = f.serial != last_serial ? 0 : std::min(quiet + 1, 1000);
     last_serial = f.serial;
-    if (quiet < 3) g_dlss_seen = true;
   }
-  use = have && m.dlss11_hold.Pick(quiet < 3, "D3D11") && MotionFrom() != 1;
+  use = have && m.dlss11_hold.Pick(quiet < 3, "D3D11", f.width, f.height) && MotionFrom() != 1;
   const uint32_t out_width = g_seen.width, out_height = g_seen.height;
   ID3D11Device* const native = reinterpret_cast<ID3D11Device*>(dev->get_native());
   ID3D11Texture2D* fitted = nullptr;
@@ -3419,7 +3430,8 @@ ID3D12Resource* EffectDepthCopy(effect_runtime* runtime, device* dev) {
 // size, so it goes with the game's vectors instead. Without it (HSF.fx missing or off), full-resolution vectors keep the game's depth and Streamline's side
 // brings that depth up to the vectors' size (depth_fit.h); only other size mismatches fall back to flow.
 bool NgxFeed(effect_runtime* runtime, device* dev, const hsf::ngx::Frame& ngx_frame, hsf::slbring::FrameFeed& feed, void (*log)(const char*)) {
-  if (DlssWithoutEffects(dev->get_api()) && (!ngx_frame.motion || !ngx_frame.depth)) return false;
+  // On the game-Streamline route another call can arrive between source selection and this feed.
+  if (DlssWithoutEffects(dev->get_api()) && (!ngx_frame.motion || !ngx_frame.depth || hsf::motiontiming::Placeholder(ngx_frame.width, ngx_frame.height))) return false;
   ID3D12Resource* ngx_depth = ngx_frame.depth;
   bool ngx_depth_from_effect = false;
   if (ngx_frame.motion != nullptr && ngx_frame.depth != nullptr) {
@@ -3515,17 +3527,16 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
     if (have) {
       ngx_quiet = ngx_frame.serial != ngx_serial ? 0 : ngx_quiet + 1;
       ngx_serial = ngx_frame.serial;
-      if (ngx_quiet < 3) g_dlss_seen = true;
     }
     static SourceHold hold;
-    use_ngx = have && hold.Pick(ngx_quiet < 3, "D3D12") && MotionFrom() != 1;
+    use_ngx = have && hold.Pick(ngx_quiet < 3, "D3D12", ngx_frame.width, ngx_frame.height) && MotionFrom() != 1;
   }
   hsf::slbring::FrameFeed ngx_feed;
   if (use_ngx) use_ngx = NgxFeed(runtime, dev, ngx_frame, ngx_feed, &hsf::slbring::LogLine);
   g_using_dlss = use_ngx;
   if (g_ngx_input) UpdateDlssWait(use_ngx);
   const bool source_changed = use_ngx != ngx_used;
-  if (source_changed) {
+  if (source_changed && !g_waiting_dlss) {
     char text[120];
     std::snprintf(text, sizeof(text), "motion from %s", use_ngx ? "the game's DLSS" : "flow");
     hsf::slbring::LogLine(text);
@@ -3662,9 +3673,8 @@ void DriveMotionChoice() {
     }
     ngx_fresh = s_serial != 0 && hsf::slgame::GameFrames() - s_frame_at < hsf::motiontiming::NGX_FRESH_FRAMES &&
                 GetTickCount64() - s_time_at < hsf::motiontiming::NGX_FRESH_MS;
-    if (ngx_fresh) g_dlss_seen = true;
     static SourceHold hold;
-    g_sl_ngx_ok = hold.Pick(ngx_fresh, "game-Streamline route, NGX");
+    g_sl_ngx_ok = hold.Pick(ngx_fresh, "game-Streamline route, NGX", f.width, f.height);
   }
   const bool optical = MotionFrom() == 1 || (!flowing && (MotionFrom() == 0 || g_dlss_seen));
   g_sl_game_data = !optical && flowing;
@@ -4637,10 +4647,9 @@ void VkDlssMotion(effect_runtime* runtime, device* dev) {
   if (have) {
     quiet = g_vk_dlss_frame.serial != last_serial ? 0 : std::min(quiet + 1, 1000);
     last_serial = g_vk_dlss_frame.serial;
-    if (quiet < 3) g_dlss_seen = true;
   }
   static SourceHold hold;
-  use = have && hold.Pick(quiet < 3, "Vulkan") && MotionFrom() != 1;
+  use = have && hold.Pick(quiet < 3, "Vulkan", g_vk_dlss_frame.width, g_vk_dlss_frame.height) && MotionFrom() != 1;
   // Once: whether the calls go to the queue the frames are presented on. On another queue nothing orders HSF's bridge copy after the call's copy.
   static bool queue_logged = false;
   if (!queue_logged && use) {
@@ -5688,7 +5697,7 @@ void OnReshadePresent(effect_runtime* runtime) {
     hsf::slgame::SetCutCheck(g_sl_cut_check);
     hsf::slgame::SetQuickOff(g_sl_quick_off);
     hsf::slgame::SetScoreGuard(g_sl_score_guard);
-    hsf::slgame::SetGeneration(FgNow(), FramesInUse());
+    hsf::slgame::SetGeneration(FgNow(), FramesInUse(), DlssWithoutEffects(device_api::d3d12));
     // Generation off while another program's window is in front, and for FOCUS_BACK_MS after the game's comes back: Crimson Desert drops its device when its window gets focus
     // back with frame generation on. Nobody looks at a game behind another window, so this costs nothing anywhere else.
     {
