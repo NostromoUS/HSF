@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -156,17 +157,31 @@ jobs:
           }
 
       - name: Upload the clean x64 update
+        id: archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: HSF-0.13-Control-RR-AutoUI-PR24-x64
           path: package/
           if-no-files-found: error
 
-      - name: Download the uploaded update for verification
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: HSF-0.13-Control-RR-AutoUI-PR24-x64
-          path: verified
+      - name: Verify the uploaded ZIP by artifact ID
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_ID: ${{ steps.archive.outputs.artifact-id }}
+          ARCHIVE_HASH: ${{ steps.archive.outputs.artifact-digest }}
+        run: |
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARCHIVE_ID/zip"
+          for ($i=0; $i -lt 6; $i++) {
+            if ($i) { Start-Sleep -Seconds 10 }
+            & gh api $endpoint > returned.zip
+            if ($LASTEXITCODE -eq 0) { break }
+          }
+          if ($LASTEXITCODE) { throw "Unable to retrieve uploaded ZIP" }
+          $digest = (Get-FileHash returned.zip -Algorithm SHA256).Hash
+          if ($digest -ne $env:ARCHIVE_HASH) { throw "ZIP hash mismatch" }
+          Write-Host "::notice::Verified https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts/$env:ARCHIVE_ID SHA-256 $digest"
+          Expand-Archive -Path returned.zip -DestinationPath verified
 
       - name: Compare every downloaded file with the staging directory
         shell: pwsh
