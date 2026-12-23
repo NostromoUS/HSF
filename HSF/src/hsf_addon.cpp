@@ -2897,17 +2897,18 @@ void UpdateDlssgMotionScale() {
 // scaled up, so the two take turns (the mod pauses its DLSS in cutscenes and menus) in one size: the helper's shared slots keep one size per start, so it
 // restarts once when the size changes (UpdatePresenter). With FlowPause the flow effect is off while the data comes. After Inspect and the score, which
 // keep reading the flow.
-// Whether the game's DLSS data counts as coming, held: a change between it and the flow has to last SOURCE_HOLD_MS. So the data is kept over short gaps (a game that
-// presents more often than it runs DLSS, a hitch), and comes back only once it keeps coming, rather than the source flapping several times a second.
+// Hold the source across short gaps (a hitch, or a game that presents more often than it runs DLSS).
+// Keep the full hold at startup and when switching to or from flow.
 constexpr ULONGLONG SOURCE_HOLD_MS = hsf::motiontiming::SOURCE_HOLD_MS;
 struct SourceHold {
   bool dlss = false;
-  ULONGLONG since = 0;  // when what comes first differed from the source in use
+  bool started = false;
   bool placeholder = false;
-  bool Pick(bool fresh, const char* where, uint32_t width, uint32_t height) {
-    // A new 1x1 texture is different from a missed call. Stop immediately and
-    // start the usual hold again when real vectors return.
-    if (g_dlss_wait && MotionFrom() != 1 && hsf::motiontiming::Placeholder(width, height)) {
+  ULONGLONG since = 0;  // when what comes first differed from the source in use
+  bool Pick(bool fresh, bool new_call, const char* where, uint32_t width, uint32_t height) {
+    const bool wait = g_dlss_wait && MotionFrom() != 1;
+    // A 1x1 texture is different from a missed call. Stop immediately.
+    if (wait && hsf::motiontiming::Placeholder(width, height)) {
       if (!placeholder) Log("DlssWait: ignoring 1x1 DLSS motion vectors (AUTO SWITCH off)");
       placeholder = true;
       dlss = false;
@@ -2922,11 +2923,15 @@ struct SourceHold {
       return dlss;
     }
     if (since == 0) since = now;
-    if (now - since < SOURCE_HOLD_MS) return dlss;
+    const bool resume = wait && started && fresh;
+    const ULONGLONG hold_ms = resume ? hsf::motiontiming::DLSS_RESUME_MS : SOURCE_HOLD_MS;
+    // Cached data can still count as fresh after 100 ms. Resume only on a new DLSS call.
+    if (now - since < hold_ms || (resume && !new_call)) return dlss;
     dlss = fresh;
+    if (dlss) started = true;
     since = 0;
     char text[160];
-    std::snprintf(text, sizeof(text), "%s: the game's DLSS data %s (held for %llu ms; whether HSF uses it is logged apart)", where, dlss ? "is coming" : "stopped coming", SOURCE_HOLD_MS);
+    std::snprintf(text, sizeof(text), "%s: the game's DLSS data %s (held for %llu ms; whether HSF uses it is logged apart)", where, dlss ? "is coming" : "stopped coming", hold_ms);
     Log(text);
     return dlss;
   }
@@ -3081,7 +3086,7 @@ void Dlss11Motion(effect_runtime* runtime, device* dev) {
     quiet = f.serial != last_serial ? 0 : std::min(quiet + 1, 1000);
     last_serial = f.serial;
   }
-  use = have && m.dlss11_hold.Pick(quiet < 3, "D3D11", f.width, f.height) && MotionFrom() != 1;
+  use = have && m.dlss11_hold.Pick(quiet < 3, quiet == 0, "D3D11", f.width, f.height) && MotionFrom() != 1;
   const uint32_t out_width = g_seen.width, out_height = g_seen.height;
   ID3D11Device* const native = reinterpret_cast<ID3D11Device*>(dev->get_native());
   ID3D11Texture2D* fitted = nullptr;
@@ -3529,7 +3534,7 @@ void BringFrame(effect_runtime* runtime, device* dev, resource target, D3D12_RES
       ngx_serial = ngx_frame.serial;
     }
     static SourceHold hold;
-    use_ngx = have && hold.Pick(ngx_quiet < 3, "D3D12", ngx_frame.width, ngx_frame.height) && MotionFrom() != 1;
+    use_ngx = have && hold.Pick(ngx_quiet < 3, ngx_quiet == 0, "D3D12", ngx_frame.width, ngx_frame.height) && MotionFrom() != 1;
   }
   hsf::slbring::FrameFeed ngx_feed;
   if (use_ngx) use_ngx = NgxFeed(runtime, dev, ngx_frame, ngx_feed, &hsf::slbring::LogLine);
@@ -3641,7 +3646,7 @@ int g_sl_warp_off = hsf::safetry::ON;  // why it cannot: its own safe-try step i
 // made frame generation start there.
 bool SkipNgxCopies() { return !g_sl_ngx || hsf::slgame::InGameDlssEvaluate(); }
 bool g_sl_game_data = false;  // 1: the game's own Streamline data is in use, and HSF tags nothing of its own
-bool g_sl_ngx_ok = false;     // 2 is there: NGX gave a call within the last few real frames, held SOURCE_HOLD_MS either way
+bool g_sl_ngx_ok = false;     // 2 is there: recent NGX calls passed SourceHold
 bool g_sl_ngx_used = false;   // SlOpticalFrame sent the game's DLSS data through NGX this frame (its sizes fit)
 void DriveMotionChoice() {
   const bool flowing = hsf::slgame::GetStats().data_flowing;
@@ -3666,7 +3671,8 @@ void DriveMotionChoice() {
     static uint64_t s_serial = 0, s_frame_at = 0;
     static ULONGLONG s_time_at = 0;
     hsf::ngx::Frame f;
-    if (hsf::ngx::Latest(&f) && f.serial != s_serial) {
+    const bool new_call = hsf::ngx::Latest(&f) && f.serial != s_serial;
+    if (new_call) {
       s_serial = f.serial;
       s_frame_at = hsf::slgame::GameFrames();
       s_time_at = GetTickCount64();
@@ -3674,7 +3680,7 @@ void DriveMotionChoice() {
     ngx_fresh = s_serial != 0 && hsf::slgame::GameFrames() - s_frame_at < hsf::motiontiming::NGX_FRESH_FRAMES &&
                 GetTickCount64() - s_time_at < hsf::motiontiming::NGX_FRESH_MS;
     static SourceHold hold;
-    g_sl_ngx_ok = hold.Pick(ngx_fresh, "game-Streamline route, NGX", f.width, f.height);
+    g_sl_ngx_ok = hold.Pick(ngx_fresh, new_call, "game-Streamline route, NGX", f.width, f.height);
   }
   const bool optical = MotionFrom() == 1 || (!flowing && (MotionFrom() == 0 || g_dlss_seen));
   g_sl_game_data = !optical && flowing;
@@ -4649,7 +4655,7 @@ void VkDlssMotion(effect_runtime* runtime, device* dev) {
     last_serial = g_vk_dlss_frame.serial;
   }
   static SourceHold hold;
-  use = have && hold.Pick(quiet < 3, "Vulkan", g_vk_dlss_frame.width, g_vk_dlss_frame.height) && MotionFrom() != 1;
+  use = have && hold.Pick(quiet < 3, quiet == 0, "Vulkan", g_vk_dlss_frame.width, g_vk_dlss_frame.height) && MotionFrom() != 1;
   // Once: whether the calls go to the queue the frames are presented on. On another queue nothing orders HSF's bridge copy after the call's copy.
   static bool queue_logged = false;
   if (!queue_logged && use) {
