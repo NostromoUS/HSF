@@ -1,4 +1,4 @@
-name: HSF Lost Judgment 1x1 motion test
+name: HSF Lost Judgment 1x1 and 100 ms resume test
 
 on:
   push:
@@ -146,7 +146,7 @@ jobs:
         id: archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-0.13-Lost-Judgment-1x1-x64
+          name: HSF-0.13-Lost-Judgment-1x1-100ms-x64
           path: package/
           if-no-files-found: error
 
