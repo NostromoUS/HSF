@@ -42,6 +42,14 @@ struct Source {
 constexpr uint64_t kExternal = 1ull << 63;
 constexpr uint64_t kLifetimeMs = 500;
 
+// Do not issue a barrier using an unspecified or unsupported state.
+constexpr bool KnownState(uint32_t state) {
+  return state == D3D12_RESOURCE_STATE_COMMON || state == D3D12_RESOURCE_STATE_RENDER_TARGET ||
+         state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS || state == D3D12_RESOURCE_STATE_COPY_SOURCE ||
+         state == D3D12_RESOURCE_STATE_COPY_DEST || state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE ||
+         state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE || state == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+}
+
 // Match a game tag to the same texture once at Evaluate. No reference to the
 // game texture is held. Several frames can be queued ahead of presentation.
 class Tags {
@@ -59,7 +67,7 @@ class Tags {
     AcquireSRWLockExclusive(&lock_);
     for (auto& tag : entries_)
       if (resource ? tag.resource == resource : tag.viewport == viewport) tag = {};
-    if (resource && state != UINT32_MAX) entries_[next_++ % entries_.size()] = {resource, viewport, state, width, height, now};
+    if (resource && KnownState(state)) entries_[next_++ % entries_.size()] = {resource, viewport, state, width, height, now};
     ReleaseSRWLockExclusive(&lock_);
   }
   Source Take(const void* resource, uint32_t width, uint32_t height, uint64_t now) {

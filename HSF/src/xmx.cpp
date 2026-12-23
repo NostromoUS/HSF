@@ -736,9 +736,9 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
   if (state.refused && wanted == state.refusedShape) return false;
   // A UI gap changes the XeFG init mode only. Keep the real frame history
   // and the output textures so that normal XeFG can still generate this pair.
-  auto same_mode = current;
-  same_mode.use_ui = use_ui;
-  if (state.device && !(same_mode == wanted)) {
+  auto current_with_requested_ui = current;
+  current_with_requested_ui.use_ui = use_ui;
+  if (state.device && !(current_with_requested_ui == wanted)) {
     const auto retire = [&](ComPtr<ID3D12Resource>& resource) {
       if (resource) state.retired.Push(std::move(resource), state.pairs);
       resource.Reset();
@@ -765,7 +765,7 @@ bool Prepare(ID3D12GraphicsCommandList* list, const Parameter* params, const D3D
     state.context = it->context;
     state.parked.erase(it);
     static std::atomic<bool> noted{false};
-    if (!noted.exchange(true)) Line("back to a kept XeFG context (flags %u): the depth convention or motion changed back, no new init", flags);
+    if (!noted.exchange(true)) Line("back to a kept XeFG context (flags %u): reusing matching inputs, no new init", flags);
     state.device = device;
     state.outputDesc = output;
     state.width = width;
@@ -845,7 +845,7 @@ struct UIInput {
 };
 
 UIInput SelectUI(const Parameter* params, ID3D12Resource* back, ID3D12Resource* output, ID3D12Resource* real,
-                 ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* hudless) {
+                 ID3D12Resource* depth, ID3D12Resource* motion) {
   auto* texture = Resource(params, "DLSSG.UI");
   if (!texture) return {};
   const auto target = output->GetDesc();
@@ -857,7 +857,8 @@ UIInput SelectUI(const Parameter* params, ID3D12Resource* back, ID3D12Resource* 
     if (external.ui_state == UINT32_MAX || ui::ColourFormat(target.Format) != DXGI_FORMAT_R10G10B10A2_UNORM) return {};
     source = {ui::kExternal | external.generation, external.ui_state};
   }
-  if (texture == back || texture == output || texture == real || texture == depth || texture == motion || texture == hudless ||
+  if (texture == back || texture == output || texture == real || texture == depth || texture == motion ||
+      texture == Resource(params, "DLSSG.HUDLess") ||
       Resource(params, "DLSSG.UIAlpha") || !ui::Compatible(texture->GetDesc(), back->GetDesc(), target)) return {};
   if (!ui::FullExtent(Value<unsigned int>(params, "DLSSG.UISubrectBaseX", 0u), Value<unsigned int>(params, "DLSSG.UISubrectBaseY", 0u),
                       Value<unsigned int>(params, "DLSSG.UISubrectWidth", 0u), Value<unsigned int>(params, "DLSSG.UISubrectHeight", 0u), width, height) ||
@@ -882,8 +883,7 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
   const auto requested = (std::max)(Value<unsigned int>(params, "DLSSG.MultiFrameCount", 1), 1u);
   const auto requestedIndex = std::clamp(Value<unsigned int>(params, "DLSSG.MultiFrameIndex", 1), 1u, requested);
   // Multi-frame requests share the two real inputs. Consume the tag only once.
-  auto* hudless = requestedIndex == 1 ? Resource(params, "DLSSG.HUDLess") : nullptr;
-  const UIInput input = requestedIndex == 1 && !state.ui_disabled ? SelectUI(params, backbuffer, interpolated, real, depth, motion, hudless) : UIInput{};
+  const UIInput input = requestedIndex == 1 && !state.ui_disabled ? SelectUI(params, backbuffer, interpolated, real, depth, motion) : UIInput{};
   const auto& last = state.frames[state.current];
   const bool use_ui = requestedIndex == 1 ? input.resource && (!last.valid || ui::Pair(last.ui_id, input.source.id)) : state.use_ui;
   // Prepare sets `failed` itself when retrying cannot help.
@@ -910,6 +910,7 @@ bool Generate(ID3D12GraphicsCommandList* list, const Parameter* params) {
     state.lastCaptureMs = now;
     state.current ^= 1;
     auto& next = state.frames[state.current];
+    auto* hudless = Resource(params, "DLSSG.HUDLess");
     const uint32_t hint = hudless ? tagstates::GetExternalHud().hudless_state : UINT32_MAX;
     const auto hudless_state = hint == UINT32_MAX ? kInputState : static_cast<D3D12_RESOURCE_STATES>(hint);
     if (!Capture(device, list, next.backbuffer, backbuffer, kBackbufferState) || !Capture(device, list, next.depth, depth, kInputState) ||
