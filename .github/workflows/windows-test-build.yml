@@ -162,6 +162,27 @@ jobs:
           path: package/
           if-no-files-found: error
 
+      - name: Download the uploaded update for verification
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: HSF-0.13-Control-RR-AutoUI-PR24-x64
+          path: verified
+
+      - name: Compare every downloaded file with the staging directory
+        shell: pwsh
+        run: |
+          $original = @(Get-ChildItem package -Recurse -File)
+          $returned = @(Get-ChildItem verified -Recurse -File)
+          if ($original.Count -ne $returned.Count) { throw "Artifact file count changed" }
+          foreach ($file in $original) {
+            $relative = [IO.Path]::GetRelativePath((Resolve-Path 'package').Path, $file.FullName)
+            $downloaded = Join-Path 'verified' $relative
+            $hash = (Get-FileHash $downloaded -Algorithm SHA256).Hash
+            if ($hash -ne (Get-FileHash $file.FullName -Algorithm SHA256).Hash) { throw "Mismatch for $relative" }
+          }
+          $addon = (Get-FileHash 'verified/hsf.addon64' -Algorithm SHA256).Hash
+          Write-Host "::notice::All $($original.Count) downloaded files match. hsf.addon64 SHA-256 $addon"
+
   standalone:
     name: Check ${{ matrix.feature }} independently
     runs-on: windows-2025
@@ -173,7 +194,7 @@ jobs:
           - feature: Control-RR HDR10 bridge
             revision: 'fd4a60e0242470e1f3967c6d32675b23cbc9b80c'
           - feature: Automatic XeFG UI
-            revision: 'f151bd754d6c595197e68d1dc983cd581ee44cc1'
+            revision: 'ac3c867822e0e3f1824e5af447689754a3c8c008'
     steps:
       - name: Check out the isolated change
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
