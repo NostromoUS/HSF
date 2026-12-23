@@ -36,6 +36,8 @@ void Start(const wchar_t* log_path, const wchar_t* folder, const StartOptions& o
 void NoteDevice(void* device);
 // Control-RR replaces its FP16 surfaces on resize. Validate them at runtime creation.
 void CheckBridgeBuffers(void* native);
+// Zero unless the Control-RR HDR10 bridge is verified. Changes when its surfaces are replaced.
+uint64_t ControlRRBufferGeneration();
 // Once a frame on the thread that presents: logs now and then what DLSS-G says.
 void Poll();
 // Tags this frame's depth and motion for someone else's Streamline (the game's own, slgame::TagOptical) on `command_list`. extent is left, top, width, height.

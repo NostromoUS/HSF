@@ -721,6 +721,7 @@ PrivateDataFn original_data = nullptr;
 void** data_table = nullptr;
 std::atomic<IDXGIObject*> chain{nullptr};
 std::atomic<bool> unverified{false};
+std::atomic<uint64_t> buffer_generation{0};
 MODULEINFO reshade{};
 
 HMODULE Module(const void* address) {
@@ -835,6 +836,7 @@ bool Verify(IUnknown* made, HMODULE rr) {
     Line("Control-RR: could not expose the FP16 colour space to ReShade");
     return false;
   }
+  ++buffer_generation;
   chain.store(swap.Get());
   PublishOutput(swap.Get());
   Line("Control-RR: HDR10 bridge active; game and ReShade FP16, Streamline RGB10A2, HSF conversion off");
@@ -1818,8 +1820,14 @@ void CheckBridgeBuffers(void* native) {
   auto* swap = static_cast<IDXGISwapChain3*>(native);
   const bool mismatch = !controlrr::MatchingBuffers(swap);
   if (!mismatch) controlrr::PublishOutput(swap);
+  ++controlrr::buffer_generation;
   if (controlrr::unverified.exchange(mismatch) != mismatch)
     Line(mismatch ? "Control-RR: buffer mismatch after resize; FG paused" : "Control-RR: bridge buffers recovered");
+}
+
+uint64_t ControlRRBufferGeneration() {
+  if (!controlrr::chain.load() || controlrr::unverified.load()) return 0;
+  return controlrr::buffer_generation.load();
 }
 
 void NoteDevice(void* device) {
