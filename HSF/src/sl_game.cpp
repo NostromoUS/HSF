@@ -2,7 +2,6 @@
 // jumps to the hook; the hook calls a trampoline holding the moved prologue, which jumps back. Anything unexpected at a function's start means no hook there, only a log line.
 #include "sl_game.h"
 #include "xmx.h"
-#include "xmx_ui.h"
 #include "hsf_log.h"
 #include "version.h"
 #include "motion_timing.h"
@@ -286,7 +285,6 @@ void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bo
   alignas(sl::Resource) unsigned char resource_bytes[sizeof(sl::Resource)];
   const bool have_resource = tag.resource != nullptr && SafeCopy(resource_bytes, tag.resource, sizeof(resource_bytes));
   if (!have_resource) {
-    if (tag.type == sl::kBufferTypeUIColorAndAlpha) hsf::xmx::ui::tags.Record(nullptr, viewport, 0, 0, 0, 0);
     ++seen->null_count;
     if (seen->null_count <= 5 || g_tracing)
       Line("%s vp%u %s(%u): no resource%s lifecycle %s", KIND_NAMES[kind], viewport, BufferName(tag.type), tag.type, tag.resource == nullptr ? "" : " (unreadable)", LifecycleName(tag.lifecycle));
@@ -340,11 +338,6 @@ void SeeTag(Kind kind, uint32_t viewport, const sl::ResourceTag* tag_address, bo
   seen->has_cmd = has_cmd;
   // The state the game tagged it in, for XeMFG's copies (xmx.h).
   hsf::xmx::tagstates::Record(res.native, res.state);
-  if (tag.type == sl::kBufferTypeUIColorAndAlpha) {
-    const bool full = have_desc && tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent &&
-                      hsf::xmx::ui::FullExtent(tag.extent.left, tag.extent.top, tag.extent.width, tag.extent.height, width, height);
-    hsf::xmx::ui::tags.Record(full ? res.native : nullptr, viewport, res.state, width, height, GetTickCount64());
-  }
 }
 
 void LogMatrix(const char* name, const sl::float4x4& m) {

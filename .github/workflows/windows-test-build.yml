@@ -1,8 +1,8 @@
-name: HSF Lost Judgment queue startup test
+name: HSF Control and Lost Judgment with standard XeFG
 
 on:
   push:
-    branches: [hsf-lj-queue-test-build]
+    branches: [hsf-control-lj-no-ui]
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S HSF -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test reflex2_turn_test flow_fit_test hdr_out_test xmx_ui_test --parallel 4 > build-output.txt 2>&1
+          cmake --build build --target hsf_addon hsf_dlssg_helper hsf_monitor sl_copies_test xmx_discovery_test tensor_choice_test monitor_link_test session_test reflex2_turn_test flow_fit_test hdr_out_test --parallel 4 > build-output.txt 2>&1
           if errorlevel 1 (
             type build-output.txt
             for /f "delims=" %%m in ('findstr /i /c:"error " build-output.txt') do echo ::error::%%m
@@ -81,14 +81,6 @@ jobs:
           build\session_test.exe || exit /b 1
           build\reflex2_turn_test.exe || exit /b 1
           build\flow_fit_test.exe || exit /b 1
-
-      - name: Test automatic XeFG UI selection and native RGBA8 copies
-        shell: pwsh
-        run: |
-          $output = & ./build/xmx_ui_test.exe
-          $result = $LASTEXITCODE
-          $output | ForEach-Object { Write-Host "::notice::$_" }
-          if ($result -ne 0) { throw "Automatic XeFG UI test failed with code $result" }
 
       - name: Test the HDR and SDR conversion shaders
         shell: pwsh
@@ -128,8 +120,10 @@ jobs:
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('Control-RR: HDR10 bridge active')) {
             throw 'Missing Control-RR handoff'
           }
-          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('XeFG automatic UI')) {
-            throw 'Missing automatic XeFG UI detection'
+          if ([Text.Encoding]::ASCII.GetString($bytes).Contains('XeFG automatic UI') -or
+              (Test-Path HSF/src/xmx_ui.h) -or
+              !(Select-String -Path HSF/src/xmx.cpp -SimpleMatch 'execute.uiComposition = 0;')) {
+            throw 'Expected standard XeFG without automatic UI compositing'
           }
           if (![Text.Encoding]::ASCII.GetString($bytes).Contains('DlssWait: ignoring 1x1 DLSS motion vectors (AUTO SWITCH off)')) {
             throw 'Missing 1x1 motion guard'
@@ -163,7 +157,7 @@ jobs:
         id: archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: HSF-0.13-LostJudgment-QueueStart-x64
+          name: HSF-0.13-Control-LostJudgment-Standard-XeFG-x64
           path: package/
           if-no-files-found: error
 
